@@ -47,15 +47,27 @@ scripts/sd-fin-import ~/Downloads/checking.csv --account acct-mybank-checking
 scripts/sd-balance acct-mybank-checking 2450.18
 ```
 
-If purchases come in as positive numbers, add `--flip`. If the importer can't find the date, amount or description columns, your bank uses headers it doesn't know yet.
+Pass `--account` on every import until you add the account's name to `accountKeywords` in `registry/finance-rules.json`, which lets the importer recognize the file name. If purchases come in as positive numbers, add `--flip`. The importer skips rows with an unreadable date or amount without saying so, so compare its "Parsed N rows" line to the number of rows in your file. If it can't find the date, amount or description columns at all, your bank uses headers it doesn't know yet.
 
 > Help me add my checking account to `data/accounts.json`, then dry-run `sd-fin-import` on `~/Downloads/<file>.csv`. If the columns don't match, show me the CSV header (not the rows) and tell me what to change.
 
-Repeat for each card and account. Credit cards are `"kind": "liability"`, `"type": "credit-card"`, with a negative balance.
+Repeat for each card and account. Credit cards are `"kind": "liability"`, `"type": "credit-card"`, and what you owe goes in as a negative number:
+
+```bash
+scripts/sd-balance acct-mybank-card -376.67
+```
 
 ## 3. Tell it about your budget
 
-Open `data/budget.json` and replace the `null`s: take-home pay, how often it lands, the next payday, and fixed costs like rent and subscriptions. Leave category ceilings empty until you've watched a month or two of real spending. `schemas/budget.schema.json` lists everything else it understands (goals, a known future change in income).
+Open `data/budget.json` and replace the `null`s: take-home pay, how often it lands, and the next payday (a date in the future). Fixed costs like rent and subscriptions go in `fixedCosts`, one entry each:
+
+```json
+"fixedCosts": [
+  { "id": "cost-rent", "name": "Rent", "amount": 1500, "cadence": "monthly", "dueDayOfMonth": 1 }
+]
+```
+
+ Leave category ceilings empty until you've watched a month or two of real spending. `schemas/budget.schema.json` lists everything else it understands (goals, a known future change in income).
 
 > Walk me through `data/budget.json` one field at a time. Ask me for each number, and don't guess any of them.
 
@@ -66,9 +78,9 @@ scripts/sd-fin-categorize --all
 scripts/sd-fin-report
 ```
 
-The first command applies `registry/finance-rules.json`. The second writes `reports/finance-latest.md` and the dashboard's data. Read the Markdown report. Anything filed under `other` is a rule you haven't written yet.
+The first command applies `registry/finance-rules.json`. The second writes `reports/finance-latest.md` and the dashboard's data for the current month. If your export covers an earlier month, run `scripts/sd-fin-report --month 2026-09` instead. Read the report's "Spending by category" section. Anything under `miscellaneous`, rent included, is a merchant no rule matches yet.
 
-> Read `reports/finance-latest.md` and list the merchants that landed in `other`. Propose rules for `registry/finance-rules.json` that would catch them, show me the diff, and wait for my yes.
+> Read `reports/finance-latest.md` and list the merchants that landed in `miscellaneous`. Propose rules for `registry/finance-rules.json` that would catch them, show me the diff, and wait for my yes.
 
 ## 5. Open the dashboard
 
@@ -83,6 +95,8 @@ Commit what you have:
 ```bash
 git add data registry && git commit -m "First import" && git push
 ```
+
+`reports/` holds generated copies of the same numbers. Commit them if you want a dated history, or add `reports/` to `.gitignore` if you don't.
 
 ## 6. Plaid, in sandbox
 
