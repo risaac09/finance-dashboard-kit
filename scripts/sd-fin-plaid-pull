@@ -1,0 +1,1625 @@
+#!/usr/bin/env python3
+"""sd-fin-plaid-pull — pull balances and transactions from Plaid into the finance data.
+
+Stdlib only (urllib), no pip install. Credentials and access tokens stay local
+and gitignored; nothing secret is committed. Run this on the Mac, not in CI.
+
+Setup, once:
+  1. Get a Plaid client_id and secret from the Plaid dashboard. Put them in the
+     environment or in ~/.secrets/plaid.env (KEY=VALUE per line):
+        PLAID_CLIENT_ID=...
+        PLAID_SECRET=...
+        PLAID_ENV=sandbox        # or production
+  2. Link each bank once. Plaid Hosted Link is the direct path: it supplies
+     the HTTPS browser page and handles the OAuth return trip, so this opens a
+     browser, waits for the result, exchanges the returned public_token, and
+     registers the item, all without a token ever touching the terminal.
+        scripts/sd-fin-plaid-pull --add-link --item-name mybank
+     The Plaid Quickstart flow still works as a fallback (e.g. headless, or a
+     sandbox institution Hosted Link does not cover). Its backend prints an
+     access_token after you connect an institution; register that here. The
+     flag takes no value: the token is read from the terminal with echo off,
+     so it never lands in shell history or in ps output.
+        scripts/sd-fin-plaid-pull --add-access-token --item-name mybank
+     Or, if you have a public_token instead, let this script exchange it:
+        scripts/sd-fin-plaid-pull --exchange --item-name mybank
+     Both accept a piped value for the scripted case:
+        pbpaste | scripts/sd-fin-plaid-pull --add-access-token --item-name mybank
+     Breaking change: both flags used to take the token as an argv value. That
+     form now exits with an explanation instead of registering the item.
+  3. Run a sync. The first run prints each Plaid account it sees and asks you to
+     map it to an acct-* id from data/accounts.json in registry/plaid-tokens.json. Fill the
+     accountMap, then run again:
+        scripts/sd-fin-plaid-pull
+
+Reconnecting a dead item:
+  A bank that stops answering comes back through Link, not through a flag on an
+  API call. Update mode keeps the existing access_token AND the existing Plaid
+  account_ids, so registry/plaid-tokens.json needs no edit; a fresh re-link
+  mints new account_ids and orphans every accountMap entry.
+        scripts/sd-fin-plaid-pull --update-link --item-name mybrokerage
+  For NO_ACCOUNTS, where the item authenticates but shares no accounts, add
+  --select-accounts to reopen the bank's account picker. Re-authenticating
+  alone does not fix that one.
+        scripts/sd-fin-plaid-pull --update-link --item-name capitalone --select-accounts
+  Plaid Hosted Link supplies the HTTPS browser page and handles the OAuth
+  return trip. The command opens that page and waits for Plaid to report the
+  result; it needs no local web server or redirect URI.
+
+Turning on Liabilities for an item that was linked without it:
+  Setting "liabilities": true in registry/plaid-tokens.json only tells this
+  script to make the call. Plaid gates the product on per-Item consent granted
+  during a Link session, so an Item linked for transactions alone answers
+  /liabilities/get with ADDITIONAL_CONSENT_REQUIRED however the registry is
+  set. Ask for the consent in update mode, then flip the registry flag and
+  sync; this keeps the access_token and the account_ids, so no map is orphaned.
+        scripts/sd-fin-plaid-pull --update-link --item-name chase --consent-liabilities
+  A successful run sets the registry flag itself, so the next ordinary sync
+  picks up the statement facts with no second edit to remember.
+
+After that, `scripts/sd-fin-plaid-pull` pulls new balances and transactions
+incrementally (Plaid sync cursors are stored per item), dedupes and categorizes
+them through the same path as the CSV importer, and refuses business-role
+accounts. Follow it with `scripts/sd-fin-report`.
+
+Dedupe runs on two keys, because one is not enough. The hash catches a repeat of
+a row Plaid already sent. It cannot catch the same real charge arriving from a
+CSV export too, since txn_hash includes the description and the two feeds word it
+differently, so finlib.covered_by_other_feed compares account, date, and amount
+across sources instead. Plaid is canonical where they overlap: the Plaid row
+replaces the CSV row in place (adopt_other_feed_row) rather than landing beside
+it.
+
+Signs: Plaid reports money leaving an account as a positive amount; this script
+flips that to the repo convention where negative is money out.
+
+Checks: Plaid sends no Classification column, so a check arrives as the bare
+description "Check". apply_plaid_check reads Plaid's own metadata instead and
+marks it a transfer. See plaidCheckRule in registry/finance-rules.json.
+
+Exit codes. ~/scripts/finance-dashboard-open.sh reads these, so they are a
+contract, not an implementation detail. Keep them stable.
+  0  every registered item synced. Nothing to warn about.
+  1  the run hit a hard stop (bad arguments, a ledger hash collision).
+     Python's own uncaught-error code lands here too. A hard stop before the
+     write block writes nothing. A hard stop inside it can leave some of the
+     three files written, so the message names exactly which ones landed.
+  2  Plaid is not set up yet: no credentials, or no item registered. The
+     launcher treats this as a missing optional feature and stays quiet,
+     because the dashboard reads the finance data either way.
+  3  at least one registered item failed to sync, so some figures are stale.
+     The launcher warns loudly on any code it does not recognize, which is
+     what a stale-data run should get. Never reuse 2 for this.
+  4  a saving sync was refused because the checkout is not a clean, current
+     main branch. No finance data or Plaid cursor is written.
+"""
+
+import argparse
+import copy
+import datetime as dt
+import getpass
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import finlib as F
+
+TOKENS_PATH = os.path.join(F.REGISTRY, "plaid-tokens.json")
+
+# See the exit-code contract in the module docstring before changing these.
+EXIT_NOT_CONFIGURED = 2
+EXIT_ITEM_FAILED = 3
+EXIT_WRITE_REFUSED = 4
+
+# The one Plaid error code that means a human has to re-link the bank. Every
+# other code, and a bare network error, clears on a retry or needs a different
+# fix, so telling you to re-auth would send you on a wasted trip.
+REAUTH_CODE = "ITEM_LOGIN_REQUIRED"
+ROOT = Path(__file__).resolve().parents[1]
+
+
+FETCH_TIMEOUT_SECONDS = 60
+# git variables that decide which repository or configuration a command sees.
+# The guard names its repository with `git -C`, which does not override
+# GIT_DIR or GIT_WORK_TREE, so a wrapper (a hook, a launcher, an agent harness)
+# that exported them would have the guard inspect some other clean main. The
+# ones kept are the transport and non-interactivity settings fetch needs.
+GIT_ENV_KEEP = {
+    "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_TERMINAL_PROMPT",
+    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_EXEC_PATH",
+}
+
+
+def _git_env():
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith("GIT_") or k in GIT_ENV_KEEP}
+
+
+def sync_write_refusal(root=ROOT):
+    """Return why an ordinary sync may not write, or None when it is safe.
+
+    The cursor lives in one gitignored file, but the rows land in whatever
+    branch is checked out, which is how rows were once stranded. A saving sync
+    therefore needs HEAD on main, equal to what origin's main is right now, and
+    the finance data clean. "Right now" means the tip this very fetch returned
+    (FETCH_HEAD), not refs/remotes/origin/main, which a clone with no fetch
+    refspec never updates.
+    """
+    def git(*args, timeout=None):
+        try:
+            return subprocess.run(
+                ["git", "-C", str(root), *args],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=_git_env(),
+                timeout=timeout,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return exc
+
+    branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
+    if isinstance(branch, Exception) or branch.returncode != 0:
+        return "HEAD is detached or the current branch cannot be determined"
+    branch_name = branch.stdout.strip()
+    if branch_name != "main":
+        return f"current branch is {branch_name!r}, not main"
+
+    fetched = git("fetch", "origin", "main", timeout=FETCH_TIMEOUT_SECONDS)
+    if isinstance(fetched, subprocess.TimeoutExpired):
+        return f"git fetch origin main timed out after {FETCH_TIMEOUT_SECONDS}s"
+    if isinstance(fetched, Exception) or fetched.returncode != 0:
+        return "git fetch origin main failed"
+
+    head = git("rev-parse", "--verify", "HEAD")
+    tip = git("rev-parse", "--verify", "FETCH_HEAD")
+    if (isinstance(head, Exception) or isinstance(tip, Exception)
+            or head.returncode != 0 or tip.returncode != 0):
+        return "HEAD or origin/main could not be resolved after fetch"
+    if head.stdout.strip() != tip.stdout.strip():
+        return "HEAD does not equal origin/main after fetch"
+
+    status = git("status", "--porcelain", "--", "data", "registry/finance-rules.json")
+    if isinstance(status, Exception) or status.returncode != 0:
+        return "Git status for finance data could not be checked"
+    if status.stdout.strip():
+        return "finance data or registry/finance-rules.json is dirty"
+    return None
+
+
+def load_env():
+    """Environment first, ~/.secrets/plaid.env behind it."""
+    env = dict(os.environ)
+    secrets = os.path.expanduser("~/.secrets/plaid.env")
+    if os.path.exists(secrets):
+        with open(secrets, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env.setdefault(k.strip(), v.strip())
+    return env
+
+
+def load_creds():
+    env = load_env()
+    return env.get("PLAID_CLIENT_ID"), env.get("PLAID_SECRET"), env.get("PLAID_ENV", "sandbox")
+
+
+def read_secret(label):
+    """Read one credential without it touching argv.
+
+    getpass reads straight from the terminal with echo off, so the value never
+    reaches the scrollback either. A piped or redirected stdin is honored for
+    the scripted case (getpass falls back to a plain read and warns), which
+    keeps `pbpaste | sd-fin-plaid-pull --add-access-token ...` working.
+    """
+    if not sys.stdin.isatty():
+        value = sys.stdin.readline().strip()
+    else:
+        value = getpass.getpass(f"{label} (input hidden): ").strip()
+    if not value:
+        sys.exit(f"No {label} supplied.")
+    return value
+
+
+SECRET_FLAGS = ("--exchange", "--add-access-token")
+
+
+def reject_argv_secret(argv):
+    """Catch the old value-taking form of the two credential flags.
+
+    Both flags used to take the token as an argv value. They no longer do, and
+    that is a hard break: anyone with the old invocation in a note or a shell
+    alias hits it. Left to argparse it fails as "unrecognized arguments", which
+    prints the token back and explains nothing.
+
+    So the old form is caught here, before parsing, and answered with the new
+    form and a rotation instruction. The rotation matters more than the syntax:
+    running the old command already wrote the token to shell history, and a
+    Plaid access token does not expire on its own.
+    """
+    for i, arg in enumerate(argv):
+        flag = arg.split("=", 1)[0]
+        # argparse allows unambiguous prefixes, so --add-access is --add-access-token.
+        # Matching the full names alone let the abbreviated old form through to
+        # argparse, which prints the token back in "unrecognized arguments".
+        full = [f for f in SECRET_FLAGS if f.startswith(flag)]
+        if len(flag) < 3 or not flag.startswith("--") or len(full) != 1:
+            continue
+        flag = full[0]
+        # Either `--flag=token` or `--flag token`. A following argument that
+        # starts with a dash is the next option, not a value.
+        carries_value = "=" in arg or (
+            i + 1 < len(argv) and not argv[i + 1].startswith("-")
+        )
+        if not carries_value:
+            continue
+        sys.exit(
+            f"{flag} no longer takes a value.\n"
+            f"Run `scripts/sd-fin-plaid-pull {flag} --item-name NAME` and paste the\n"
+            "token at the prompt, or pipe it in:\n"
+            f"  pbpaste | scripts/sd-fin-plaid-pull {flag} --item-name NAME\n"
+            "A token passed as an argument is visible to any local process through ps\n"
+            "and is written to shell history, where it stays valid indefinitely.\n"
+            "The token in the command you just ran is now in your history. Rotate it:\n"
+            "remove the Item in the Plaid dashboard and relink."
+        )
+
+
+def load_tokens():
+    if os.path.exists(TOKENS_PATH):
+        with open(TOKENS_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    return {"items": []}
+
+
+def save_tokens(obj):
+    """Write the token registry readable only by its owner.
+
+    This file holds live Plaid access tokens, which are long-lived: they do not
+    expire on their own and stay valid until the Item is removed, so a leaked
+    one keeps working. A plain open() takes the process umask, which on this Mac
+    left the file world-readable at 0644 while ~/.secrets/plaid.env alongside it
+    was correctly 0600. The mode is set on the temp file before the rename, so
+    the registry is never briefly readable at the real path.
+    """
+    tmp = TOKENS_PATH + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, TOKENS_PATH)
+    os.chmod(TOKENS_PATH, 0o600)  # also tightens a registry written before this
+
+
+class PlaidError(Exception):
+    """A Plaid API call failed. Raised rather than exiting so one dead
+    institution does not discard every other item's already-fetched work: an
+    expired login on one card used to abort the whole run before anything was
+    written. Callers decide whether a failure is fatal for the whole run
+    (registration, no items yet) or just for one item (per-item sync loop,
+    where the other items should still get a chance to run)."""
+
+    def __init__(self, message, error_code=None):
+        super().__init__(message)
+        self.error_code = error_code
+
+
+class HardStop(Exception):
+    """A condition that must stop the whole run, not skip one item.
+
+    It travels as an exception so the item loop can unwind, roll the current
+    item back, and still print the skipped-items summary before exiting. The
+    old inline sys.exit() jumped straight out, so a run where two banks had
+    already failed reported neither.
+    """
+
+
+def plaid_post(base, cid, sec, path, payload):
+    body = dict(payload)
+    body["client_id"] = cid
+    body["secret"] = sec
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(base + path, data=data,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "ignore")
+        code = None
+        try:
+            code = json.loads(detail).get("error_code")
+        except (json.JSONDecodeError, AttributeError):
+            pass
+        raise PlaidError(f"Plaid API error {e.code} on {path}:\n{detail}", code) from e
+    except urllib.error.URLError as e:
+        raise PlaidError(f"Could not reach Plaid ({path}): {e.reason}") from e
+    except OSError as e:
+        # urllib wraps only the request half of the exchange in URLError, so a
+        # read timeout comes out as a bare TimeoutError. That is exactly what
+        # the timeout above bounds, and it is the commonest transient failure
+        # there is. Name it a Plaid error, not a defect, or the per-item guard
+        # prints a traceback for a blip.
+        raise PlaidError(f"Could not reach Plaid ({path}): {e}") from e
+
+def apply_credit_liability(account, liability, as_of):
+    """Merge Plaid's statement facts without confusing them with current balance."""
+    previous_cycle = account.get("statementClosingDate")
+    closing_date = liability.get("last_statement_issue_date")
+    statement = liability.get("last_statement_balance")
+    due_date = liability.get("next_payment_due_date")
+    minimum = liability.get("minimum_payment_amount")
+    last_payment = liability.get("last_payment_amount")
+    last_payment_date = liability.get("last_payment_date")
+
+    if "last_statement_balance" in liability:
+        account["statementBalance"] = (
+            None if statement is None else round(-abs(float(statement)), 2)
+        )
+    if "last_statement_issue_date" in liability:
+        account["statementClosingDate"] = closing_date or None
+    if "next_payment_due_date" in liability:
+        account["statementDueDate"] = due_date or None
+    if "minimum_payment_amount" in liability:
+        account["minPayment"] = None if minimum is None else round(float(minimum), 2)
+    if "last_payment_amount" in liability:
+        account["lastPaymentAmount"] = (
+            None if last_payment is None else round(abs(float(last_payment)), 2)
+        )
+    if "last_payment_date" in liability:
+        account["lastPaymentDate"] = last_payment_date or None
+
+    cycle_changed = bool(closing_date and closing_date != previous_cycle)
+    # "paid" describes the statement THIS ROW NOW HOLDS -- the balance and due
+    # date written a few lines up -- so the payment has to cover that statement
+    # and postdate its closing date. Nothing else earns the label.
+    #
+    # This used to measure against the PRIOR cycle whenever a new statement had
+    # been issued since the last pull, on the reasoning that a payment pays off
+    # the statement that just closed. True about the payment, false about the
+    # field: it wrote "paid" next to a brand-new, wholly unpaid statement.
+    # Reproduced on live data: a card's new statement was marked paid on the
+    # strength of a payment made days earlier against the previous cycle. sd-fin-report reads
+    # "paid" as nothing owed (statement_amount_due returns 0.0), so the card
+    # vanished from the obligations list entirely. The next pull corrected it,
+    # which made this a one-pull window every cycle -- and that window opens
+    # the moment a sync finishes, which is exactly when
+    # finance-dashboard-open.sh puts the dashboard on screen.
+    #
+    # An on-time payer's new statement is simply not paid yet, and saying so
+    # costs nothing: autopay carries them to "scheduled" below, and delinquency
+    # is Plaid's is_overdue, not this branch.
+    paid_in_full = (
+        statement is not None
+        and last_payment is not None
+        and last_payment_date
+        and closing_date is not None
+        and last_payment_date >= closing_date
+        and abs(float(last_payment)) >= abs(float(statement))
+    )
+
+    if liability.get("is_overdue"):
+        account["statementPaymentStatus"] = "unpaid"
+    elif paid_in_full:
+        account["statementPaymentStatus"] = "paid"
+    elif account.get("autopay"):
+        account["statementPaymentStatus"] = "scheduled"
+    elif cycle_changed:
+        account["statementPaymentStatus"] = "unpaid"
+    else:
+        account.setdefault("statementPaymentStatus", "unknown")
+    account["statementStatusAsOf"] = as_of
+
+
+def setup_help(missing):
+    print("Plaid is not fully configured yet.")
+    if missing:
+        print("Missing: " + ", ".join(missing))
+    print("\nSet PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENV (env or ~/.secrets/plaid.env),")
+    print("then register an access token with --add-access-token, then run again.")
+    print("Meanwhile the manual path always works: scripts/sd-fin-import FILE")
+    print("\nSee docs/FINANCE.md, section 'Plaid auto-sync'.")
+
+
+# ---------------------------------------------------------------------------
+# Link update mode
+#
+# A dead Item comes back through Link, not through this script's API calls. Two
+# different failures land here and they need different Link flows:
+#
+#   ITEM_LOGIN_REQUIRED  the bank login or OAuth consent lapsed. A plain update
+#                        re-authenticates and the Item resumes.
+#   NO_ACCOUNTS          the Item authenticates but the bank is sharing no
+#                        accounts with it. Re-authenticating alone changes
+#                        nothing; the account picker has to be reopened, which
+#                        is --select-accounts.
+#
+# Update mode keeps the existing access_token and, crucially, the existing
+# Plaid account_ids, so registry/plaid-tokens.json needs no edit at all. A
+# fresh re-link instead mints new account_ids and orphans every accountMap
+# entry by hand. That is the whole reason this flag exists.
+LINK_CLIENT_NAME = "stack-data"
+# Plaid requires a stable per-user id. This registry is one person's, so a
+# constant is correct; a random one per run would fragment Plaid's own view.
+LINK_USER_ID = "stack-data-local"
+
+
+def find_item(tokens, name):
+    for item in tokens.get("items", []):
+        if item.get("name") == name:
+            return item
+    return None
+
+
+def update_link_payload(access_token, select_accounts=False,
+                        consent_liabilities=False):
+    """Body for /link/token/create in update mode.
+
+    No `products` key. Plaid rejects a link_token carrying both an access_token
+    and a product list, and update mode keeps the Item's existing products
+    regardless, so naming them here is both an error and a lie. Hosted Link is
+    the browser surface: Plaid owns its HTTPS and OAuth return trip, so this
+    local CLI needs neither a redirect URI nor a listening server.
+
+    `additional_consented_products` is the one exception, and it is not the
+    same thing as `products`. Consent is granted per Item at Link time, so an
+    Item linked for transactions alone answers /liabilities/get with
+    ADDITIONAL_CONSENT_REQUIRED no matter what the local registry says. Naming
+    liabilities here asks the user for that consent during the update flow,
+    which is the only way to add it without minting a second Item.
+    """
+    payload = {
+        "user": {"client_user_id": LINK_USER_ID},
+        "client_name": LINK_CLIENT_NAME,
+        "country_codes": ["US"],
+        "language": "en",
+        "access_token": access_token,
+        "hosted_link": {},
+    }
+    if select_accounts:
+        payload["update"] = {"account_selection_enabled": True}
+    if consent_liabilities:
+        payload["additional_consented_products"] = ["liabilities"]
+    return payload
+
+
+def new_link_payload():
+    """Body for /link/token/create when connecting a brand-new institution.
+
+    No access_token and no update block: this is the plain Link flow, so
+    Plaid needs the product list up front instead of inheriting it from an
+    existing Item. Liabilities is deliberately not named here: it bills
+    separately, so a new bank is connected for transactions and the statement
+    product is added afterwards, deliberately, by
+    `--update-link --consent-liabilities` (see docs/FINANCE.md).
+    """
+    return {
+        "user": {"client_user_id": LINK_USER_ID},
+        "client_name": LINK_CLIENT_NAME,
+        "country_codes": ["US"],
+        "language": "en",
+        "products": ["transactions"],
+        "hosted_link": {},
+    }
+
+
+def hosted_link_outcome(token_info):
+    """Return (status, detail) for the newest finished Hosted Link session.
+
+    `/link/token/get` is the callback surface for Hosted Link. A finished
+    session with an item result (or legacy on_success) is success. A finished
+    session with an exit callback is an exit. Anything unfinished remains
+    pending. The link token stays in memory only and is never written.
+    """
+    sessions = token_info.get("link_sessions") or []
+    finished = [s for s in sessions if s.get("finished_at")]
+    if not finished:
+        return None, None
+    session = max(finished, key=lambda s: s.get("finished_at", ""))
+    if session.get("exit") is not None or session.get("on_exit") is not None:
+        exit_info = session.get("exit") or session.get("on_exit") or {}
+        return "exit", exit_info
+    results = session.get("results") or {}
+    item_results = results.get("item_add_results") or []
+    if item_results or session.get("on_success") is not None:
+        return "success", session
+    return "finished", session
+
+
+def wait_for_hosted_link(base, cid, sec, link_token, timeout_seconds=1800,
+                         poll_seconds=2):
+    """Poll Plaid for a Hosted Link outcome without exposing a callback."""
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while time.monotonic() < deadline:
+            info = plaid_post(base, cid, sec, "/link/token/get",
+                              {"link_token": link_token})
+            status, detail = hosted_link_outcome(info)
+            if status:
+                return status, detail
+            time.sleep(poll_seconds)
+    except KeyboardInterrupt:
+        return "cancel", None
+    return "timeout", None
+
+
+def valid_hosted_link_url(url):
+    """Accept only Plaid's HTTPS Hosted Link origin before opening a browser."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        return (parts.scheme == "https" and
+                parts.hostname == "secure.plaid.com" and
+                parts.port in (None, 443) and
+                parts.path.startswith("/hl/") and
+                parts.username is None and parts.password is None)
+    except (TypeError, ValueError):
+        return False
+
+
+def verify_updated_item(base, cid, sec, item):
+    """Prove the repaired Item returns accounts and reconcile existing maps."""
+    resp = plaid_post(base, cid, sec, "/accounts/balance/get",
+                      {"access_token": item["accessToken"]})
+    account_ids = {a.get("account_id") for a in resp.get("accounts", [])
+                   if a.get("account_id")}
+    mapped_ids = set((item.get("accountMap") or {}).keys())
+    return {
+        "account_count": len(account_ids),
+        "unmapped_count": len(account_ids - mapped_ids),
+        "missing_mapped_count": len(mapped_ids - account_ids),
+    }
+
+
+def require_hosted_link_url(resp, tail):
+    """Pull (link_token, hosted_url) out of a /link/token/create response.
+
+    Returns (None, None) after printing why, so both Hosted Link entry points
+    (update and add) refuse the same way instead of drifting.
+    """
+    link_token = resp.get("link_token")
+    hosted_url = resp.get("hosted_link_url")
+    if not link_token or not valid_hosted_link_url(hosted_url):
+        print(f"Plaid did not return a valid Hosted Link URL. {tail}")
+        return None, None
+    return link_token, hosted_url
+
+
+def open_hosted_link_browser(hosted_url):
+    """Open the Hosted Link URL, printing the shared failure text on failure."""
+    if webbrowser.open(hosted_url):
+        return True
+    print("The browser did not open. The Hosted Link URL was not printed because it")
+    print("is a short-lived credential. Fix the desktop browser setting and re-run.")
+    return False
+
+
+def hosted_link_failure_message(status, detail, tail):
+    """One line describing why a Hosted Link session did not end in success."""
+    if status == "exit":
+        error = (detail or {}).get("error") or {}
+        reason = error.get("error_code") or (detail or {}).get("status") or "user exit"
+        return f"Link ended before success ({reason}). {tail}"
+    if status == "timeout":
+        return f"Hosted Link expired before completion. {tail}"
+    if status == "cancel":
+        return f"Stopped waiting. {tail}"
+    return f"Plaid finished without a success result. {tail}"
+
+
+def run_update_link(base, cid, sec, tokens, item_name, select_accounts,
+                    consent_liabilities=False):
+    """Mint a Hosted Link update token for one registered item and run it.
+
+    Update mode leaves the access_token and the account_ids as they were, so
+    there is no cursor to reset and, for a plain reconnect, nothing to write:
+    a successful run is followed by an ordinary sync. The one registry change
+    is the liabilities flag, written here on success rather than left to the
+    user, because consent granted without the flag set is the silent failure
+    this flag exists to prevent: the sync keeps succeeding and the statement
+    fields keep not refreshing.
+    """
+    if not item_name:
+        sys.exit("Pass --item-name to say which institution to reconnect.")
+    item = find_item(tokens, item_name)
+    if item is None:
+        known = ", ".join(sorted(i.get("name", "?") for i in tokens.get("items", []))) or "none"
+        sys.exit(f"No item named '{item_name}'. Registered: {known}.")
+
+    try:
+        resp = plaid_post(base, cid, sec, "/link/token/create",
+                          update_link_payload(item["accessToken"],
+                                              select_accounts=select_accounts,
+                                              consent_liabilities=consent_liabilities))
+    except PlaidError as exc:
+        sys.exit(str(exc))
+    link_token, hosted_url = require_hosted_link_url(resp, "The Item is unchanged.")
+    if not link_token:
+        return 1
+
+    print("Opening Plaid Hosted Link. Finish the bank flow in the browser;")
+    print("this command will wait for Plaid's completion result. Ctrl-C to give up.")
+    if not open_hosted_link_browser(hosted_url):
+        return 1
+    try:
+        status, detail = wait_for_hosted_link(base, cid, sec, link_token)
+    except PlaidError as exc:
+        sys.exit(str(exc))
+    if status == "success":
+        # Update mode may surface a public_token in the completion metadata.
+        # Ignore it: exchanging it would mint a second Item for the same bank.
+        try:
+            check = verify_updated_item(base, cid, sec, item)
+        except PlaidError as exc:
+            print(f"Link completed, but the repaired Item did not verify: {exc}")
+            return 1
+        if not check["account_count"]:
+            print(f"Link completed, but Plaid still returns no accounts for '{item_name}'.")
+            return 1
+
+        # Record the consent before judging the map. Consent is a property of
+        # the Plaid Item; a local map that does not list every account the bank
+        # shares is a separate, and usually deliberate, matter -- a bank may share
+        # an account you do not track, or a brokerage a custodial account.
+        # Writing the flag after the map gate meant those items could never
+        # record consent at all: the user completed Link, Plaid granted (and
+        # billed for) Liabilities, and the run returned early with the flag
+        # unset, which is precisely the drift this write exists to prevent.
+        if consent_liabilities and not item.get("liabilities"):
+            item["liabilities"] = True
+            save_tokens(tokens)
+            print(f"Set \"liabilities\": true on '{item_name}' in the token registry.")
+
+        if check["unmapped_count"] or check["missing_mapped_count"]:
+            print(f"Link completed and Plaid returns {check['account_count']} account(s), but")
+            print(f"the saved map differs: {check['unmapped_count']} new/unmapped and")
+            print(f"{check['missing_mapped_count']} previously mapped account(s) absent.")
+            print("Run scripts/sd-fin-plaid-pull to inspect the mapping before trusting the sync.")
+            return 1
+        print(f"'{item_name}' verified with {check['account_count']} account(s).")
+        print("Run scripts/sd-fin-plaid-pull to sync transactions and balances.")
+        return 0
+    print(hosted_link_failure_message(status, detail, f"'{item_name}' is unchanged."))
+    return 1
+
+
+def run_add_link(base, cid, sec, tokens, item_name):
+    """Connect a brand-new institution through Hosted Link and register it.
+
+    Mirrors run_update_link's Hosted Link plumbing, but there is no existing
+    Item to repair: a successful session hands back a public_token that still
+    needs exchanging for an access_token, the same exchange --exchange does by
+    hand from a Quickstart-printed value. Nothing here ever prints a
+    public_token or an access_token.
+    """
+    if not item_name:
+        sys.exit("Pass --item-name to label the institution being added.")
+    if find_item(tokens, item_name) is not None:
+        sys.exit(f"Item '{item_name}' already registered. Edit {TOKENS_PATH} to change it.")
+
+    try:
+        resp = plaid_post(base, cid, sec, "/link/token/create", new_link_payload())
+    except PlaidError as exc:
+        sys.exit(str(exc))
+    link_token, hosted_url = require_hosted_link_url(resp, "Nothing was registered.")
+    if not link_token:
+        return 1
+
+    print(f"Opening Plaid Hosted Link to connect '{item_name}'. Finish the bank flow in")
+    print("the browser; this command will wait for Plaid's completion result. Ctrl-C to give up.")
+    if not open_hosted_link_browser(hosted_url):
+        return 1
+    try:
+        status, detail = wait_for_hosted_link(base, cid, sec, link_token)
+    except PlaidError as exc:
+        sys.exit(str(exc))
+
+    if status == "success":
+        # hosted_link_outcome calls a session "success" on either shape: a
+        # populated item_add_results, or the legacy on_success callback with
+        # no item_add_results at all. Checking only the former misses a real
+        # success and reports it as a failure.
+        results = (detail or {}).get("results") or {}
+        item_results = results.get("item_add_results") or []
+        public_token = next(
+            (r.get("public_token") for r in item_results if r.get("public_token")), None
+        )
+        if not public_token:
+            legacy = (detail or {}).get("on_success") or {}
+            public_token = legacy.get("public_token")
+        if not public_token:
+            print("Link completed, but Plaid returned no public_token. Nothing was registered.")
+            return 1
+        try:
+            exchange = plaid_post(base, cid, sec, "/item/public_token/exchange",
+                                  {"public_token": public_token})
+        except PlaidError as exc:
+            print(f"Link completed, but exchanging the public_token failed: {exc}")
+            return 1
+        # Re-read rather than reuse the snapshot passed in: it was loaded
+        # before the wait above, which can run for up to half an hour, and
+        # another process (a sync, --update-link, another --add-link) may
+        # have written registry/plaid-tokens.json in the meantime. Writing the
+        # stale snapshot back would silently discard that.
+        fresh = load_tokens()
+        if find_item(fresh, item_name) is not None:
+            print(f"Link completed, but '{item_name}' was registered by another run while "
+                  "this one waited. The new access_token was not saved.")
+            return 1
+        fresh["items"].append({
+            "name": item_name, "accessToken": exchange["access_token"],
+            "cursor": None, "accountMap": {},
+        })
+        save_tokens(fresh)
+        print(f"Registered item '{item_name}'. Run scripts/sd-fin-plaid-pull to sync, "
+              "then fill its accountMap with the printed accounts.")
+        return 0
+    print(hosted_link_failure_message(status, detail, "Nothing was registered."))
+    return 1
+
+
+def apply_plaid_check(tx, description, category, transfer, r):
+    """Trust Plaid's metadata about checks the way the CSV importer trusts
+    a bank's own Classification column. Detection itself lives in
+    finlib.plaid_check_transfer, shared with sd-fin-categorize so a later
+    --all re-derive agrees with what the importer would write on a fresh
+    sync. Returns (category, transfer) unchanged when the row is not a check.
+    """
+    if transfer:
+        return category, transfer
+    pfc_primary = (tx.get("personal_finance_category") or {}).get("primary")
+    if F.plaid_check_transfer(
+        description, r,
+        transaction_code=tx.get("transaction_code"),
+        category_primary=pfc_primary,
+    ):
+        return "transfer", True
+    return category, transfer
+
+
+def normalize_plaid_transaction(tx, acct_id, account, rules, item_name, imported_at):
+    """Translate Plaid facts into the canonical transaction shape."""
+    amount = round(-float(tx["amount"]), 2)  # Plaid: + is outflow
+    date = tx.get("date") or tx.get("authorized_date")
+    desc = tx.get("merchant_name") or tx.get("name") or ""
+    txn_hash = F.txn_hash(acct_id, date, amount, desc)
+    category, transfer = F.categorize(desc, amount, rules)
+    category, transfer = apply_plaid_check(tx, desc, category, transfer, rules)
+    shared = False if transfer else F.shared_flag(
+        desc, account.get("sharedSpend", False), rules
+    )
+    pfc = tx.get("personal_finance_category") or {}
+    rec = {
+        "id": "t-" + txn_hash[:12],
+        "accountId": acct_id,
+        "date": date,
+        "amount": amount,
+        "description": desc,
+        "merchant": tx.get("merchant_name"),
+        "category": category,
+        "subcategory": pfc.get("detailed"),
+        "transfer": transfer,
+        "source": f"plaid:{item_name}",
+        "plaidId": tx["transaction_id"],
+        "transactionCode": tx.get("transaction_code"),
+        "hash": txn_hash,
+        "imported": imported_at,
+    }
+    if shared:
+        rec["shared"] = True
+    # Stored sparse, the way `shared` is: present and true only while Plaid
+    # still calls the row pending. An authorization hold is not settled money.
+    # A gas pre-auth or a hotel incidental posts at a different amount, or never
+    # posts at all, and without this the ledger has no way to say so.
+    #
+    # Nothing reads the flag yet. It has to clear the moment Plaid posts the
+    # row, or the first consumer that skips pending rows drops settled spend
+    # forever. merge_modified_transaction refreshes it from every incoming
+    # Plaid row for exactly that reason.
+    if tx.get("pending"):
+        rec["pending"] = True
+    return rec
+
+
+def refresh_pending(row, normalized):
+    """Carry Plaid's pending answer onto a stored row, in both directions.
+
+    `pending` is a Plaid fact, not a ledger one. Refreshing it is the whole
+    point of storing it: a flag that only ever turned on would weld "pending"
+    onto a posted $47 gas charge that was authorized at $200, and the first
+    consumer to skip pending rows would drop it from spend forever.
+
+    Popped rather than set false, to keep the sparse storage `shared` uses.
+
+    Returns True when the row actually changed. The caller needs that signal:
+    the run only writes transactions.json when something changed, so a refresh
+    that reports nothing gets thrown away while the cursor advances past it.
+    """
+    before = row.get("pending")
+    if normalized.get("pending"):
+        row["pending"] = True
+    else:
+        row.pop("pending", None)
+    return row.get("pending") != before
+
+
+def merge_modified_transaction(existing, normalized):
+    """Refresh Plaid facts without replacing ledger or human-owned fields."""
+    merged = dict(existing)
+    was_transfer = bool(existing.get("transfer"))
+    had_shared = "shared" in existing
+    shared = existing.get("shared")
+    category = existing.get("category")
+
+    for field in (
+        "accountId",
+        "date",
+        "amount",
+        "description",
+        "merchant",
+        "subcategory",
+        "source",
+        "plaidId",
+        "transactionCode",
+        "hash",
+    ):
+        merged[field] = normalized[field]
+    merged["transfer"] = normalized["transfer"]
+
+    refresh_pending(merged, normalized)
+
+    # Transfer treatment is a financial invariant, so a newly recognized card
+    # payment or inter-account move must stop counting as spend. Otherwise the
+    # ledger's category and sparse shared flag belong to you and survive.
+    #
+    # The category is written as "transfer" rather than None so one financial
+    # fact has one representation. finlib.categorize and the CSV importer both
+    # say "transfer"; this path said None, so the same card payment read
+    # differently depending on which feed happened to carry it, and
+    # sd-fin-categorize quietly rewrote it on the next run.
+    if normalized["transfer"]:
+        merged["category"] = "transfer"
+        merged.pop("shared", None)
+    elif was_transfer:
+        merged["category"] = normalized["category"]
+        if normalized.get("shared"):
+            merged["shared"] = True
+        else:
+            merged.pop("shared", None)
+    else:
+        merged["category"] = category
+        if had_shared:
+            merged["shared"] = shared
+        else:
+            merged.pop("shared", None)
+    return merged
+
+
+def other_feed_index(existing):
+    """(accountId, date, amount) -> queue of rows already on file, any source.
+
+    Companion to finlib.charge_index: that answers whether another feed carries
+    the charge, this hands back the row itself so it can be adopted rather than
+    merely skipped.
+    """
+    idx = {}
+    for t in existing:
+        key = (t["accountId"], t["date"], round(t["amount"], 2))
+        idx.setdefault(key, []).append(t)
+    return idx
+
+
+def claim_other_feed_row(idx, account_id, date, amount, source):
+    """Pop one same-charge row belonging to a different, non-Plaid-owned feed.
+    Mutates `idx`, so one queued row is claimed at most once per run."""
+    rows = idx.get((account_id, date, round(amount, 2)))
+    if not rows:
+        return None
+    for i, row in enumerate(rows):
+        if not row.get("plaidId") and (row.get("source") or "") != source:
+            return rows.pop(i)
+    return None
+
+
+def adopt_other_feed_row(old, normalized):
+    """A Plaid add landed on a charge an older CSV import already carries under
+    a different hash: txn_hash bakes in the description, and Plaid's cleaned-up
+    merchant name never matches a raw bank descriptor, so the hash cannot see
+    the collision. Plaid is canonical where the feeds overlap, so its row wins
+    and replaces the old one.
+
+    What does not simply carry over is what the rules already knew. They are
+    tuned against raw bank descriptors, so the CSV row's category and household
+    flag ride onto the survivor instead of Plaid's fresh guess (Plaid records
+    one Spotify charge as asterisks and Cape Verdean Liquors as "Heem Inc").
+
+    Transfer is the exception, and unions rather than overrides. Either feed
+    calling a row a transfer settles it: Plaid detects checks the CSV rules miss
+    (apply_plaid_check, added for three rent checks that were landing as
+    miscellaneous spend), while the CSV's Classification column catches moves
+    Plaid files as peer-to-peer. Taking the CSV's answer outright would undo the
+    former. When the union lands on transfer, the invariant from
+    merge_modified_transaction applies: no category, no household split.
+    """
+    merged = dict(normalized)
+    transfer = bool(old.get("transfer")) or bool(normalized.get("transfer"))
+    merged["transfer"] = transfer
+    if transfer:
+        # "transfer", not None, for the reason given in
+        # merge_modified_transaction: one financial fact, one representation,
+        # matching finlib.categorize and the CSV importer.
+        merged["category"] = "transfer"
+        merged.pop("shared", None)
+        return merged
+    merged["category"] = old.get("category")
+    if "shared" in old:
+        merged["shared"] = old["shared"]
+    else:
+        merged.pop("shared", None)
+    return merged
+
+
+def drop_plaid_row(rid, txns, added, by_plaid, by_hash, other_feed=None):
+    """Retire every trace of one Plaid transaction_id, not just the ledger row.
+
+    A removal used to rebuild the `txns` list alone. That left three stale
+    references behind, and each one caused a distinct loss.
+
+    by_hash kept the dead row's fingerprint, so the posted transaction Plaid
+    sends to replace a pending one was read as a duplicate of the row about to
+    be deleted and never landed. With the pending row then removed, the charge
+    vanished from the ledger entirely while the run reported "New transactions:
+    0. Removed: 1", which reads like routine cleanup. by_plaid kept the dead row
+    as a live upsert target. And the `added` list was never filtered at all, so
+    a transaction added on one page and removed on a later page of the same run
+    was written anyway.
+
+    Rebinding is what hid this: `txns` was reassigned rather than mutated, so
+    the indexes built from it silently described a list that no longer existed.
+    Both buckets are edited in place here for that reason. Returns the number of
+    ledger rows actually dropped.
+    """
+    dropped = 0
+    for bucket in (txns, added):
+        keep = [t for t in bucket if t.get("plaidId") != rid]
+        dropped += len(bucket) - len(keep)
+        bucket[:] = keep
+    row = by_plaid.pop(rid, None)
+    if row is not None and by_hash.get(row.get("hash")) is row:
+        del by_hash[row["hash"]]
+    elif row is None:
+        for stored_hash, stored in list(by_hash.items()):
+            if stored.get("plaidId") == rid:
+                del by_hash[stored_hash]
+    if other_feed:
+        for key, rows in other_feed.items():
+            if any(t.get("plaidId") == rid for t in rows):
+                other_feed[key] = [t for t in rows if t.get("plaidId") != rid]
+    return dropped
+
+
+def settle_hash(candidate, by_hash, owner=None):
+    """A free identity for one row, counting the row's own hash as free.
+
+    Every write path has to run its hash through here, not just the plain-add
+    branch. txn_hash rebuilds the bare content fingerprint from the incoming
+    Plaid facts, and the second of two identical charges does not own that
+    fingerprint, it owns a derivation of it. Writing the bare one back is how a
+    repeat charge collides with its own twin.
+
+    On the modified path that collision aborted the entire sync and kept
+    aborting it: the run exits before writing anything or advancing a cursor,
+    so the next run replays the same page to the same end. On the adopt path it
+    wrote two rows sharing a hash and an id, which validate.sh catches and the
+    pre-push gate refuses.
+
+    The walk restarts at occurrence 1 every time, so after a twin is removed a
+    later no-op modify can re-derive the base hash and re-mint the id with
+    nothing about the charge itself having changed. That is correct. A churned
+    id is not evidence of a data change.
+    """
+    taken = {h for h, row in by_hash.items() if row is not owner}
+    return F.disambiguated_hash(candidate, taken)
+
+
+def apply_plaid_transaction(
+    tx,
+    event,
+    acct_id,
+    account,
+    rules,
+    item_name,
+    imported_at,
+    by_plaid,
+    by_hash,
+    charges=None,
+    claimed=None,
+    other_feed=None,
+):
+    """Apply one added or modified update; return (status, new_record_or_none).
+
+    charges/claimed/other_feed carry the cross-feed guard (finlib.charge_index,
+    a dict shared across one run, and other_feed_index). Only the real-add
+    branch consults them: a modify of a row Plaid already owns returns before
+    reaching it, so omitting all three preserves the old behavior exactly.
+    """
+    normalized = normalize_plaid_transaction(
+        tx, acct_id, account, rules, item_name, imported_at
+    )
+    existing = by_plaid.get(normalized["plaidId"])
+
+    if event == "modified" and existing is not None:
+        merged = merge_modified_transaction(existing, normalized)
+        merged["hash"] = settle_hash(merged["hash"], by_hash, existing)
+        # id is derived from hash, so it follows every hash change. Leaving it
+        # behind stranded the old id on a row whose fingerprint had moved, and
+        # a later charge minting the same hash then minted the same id. Two
+        # rows shared it. validate.sh checked hash and plaidId for uniqueness
+        # but never id, so that reached the ledger and cleared the pre-push
+        # gate. The trigger is the most ordinary Plaid event there is, a hold
+        # settling at a different amount.
+        if merged["hash"] != existing.get("hash"):
+            merged["id"] = "t-" + merged["hash"][:12]
+        if merged == existing:
+            return "unchanged", None
+        # Backstop. settle_hash has already guaranteed the hash is free or the
+        # row's own, so this cannot fire unless that breaks.
+        collision = by_hash.get(merged["hash"])
+        if collision is not None and collision is not existing:
+            raise ValueError(
+                "Plaid modification collides with another ledger hash; "
+                "refusing to advance the sync cursor."
+            )
+        old_hash = existing.get("hash")
+        existing.clear()
+        existing.update(merged)
+        if old_hash != merged["hash"] and by_hash.get(old_hash) is existing:
+            del by_hash[old_hash]
+        by_hash[merged["hash"]] = existing
+        return "modified", None
+
+    if existing is not None:
+        # An `added` event for a plaidId already on file is a replay, not a new
+        # charge. It is routine: any cursor reset re-sends the whole window as
+        # adds, `"cursor": null` is the documented recovery, and Plaid forces a
+        # restart from null on PAGINATION_MUTATION_DURING_UPDATE. The row is
+        # not rewritten, but pending is Plaid's fact about it and the replay
+        # carries the current answer, so a hold that has since posted must not
+        # stay marked pending.
+        #
+        # A cleared flag has to report itself as a change. A clean replay
+        # returns duplicate for every event, and duplicates move no counter, so
+        # the save gate stayed False, transactions.json was never written, and
+        # save_tokens advanced the cursor anyway. Plaid does not re-send after
+        # that, so the stale pending became permanent.
+        if refresh_pending(existing, normalized):
+            return "refreshed", None
+        return "duplicate", None
+
+    if charges is not None and F.covered_by_other_feed(
+        charges, claimed, acct_id,
+        normalized["date"], normalized["amount"], normalized["source"],
+    ):
+        old = claim_other_feed_row(
+            other_feed, acct_id,
+            normalized["date"], normalized["amount"], normalized["source"],
+        )
+        if old is not None:
+            merged = adopt_other_feed_row(old, normalized)
+            merged["hash"] = settle_hash(merged["hash"], by_hash, old)
+            merged["id"] = "t-" + merged["hash"][:12]
+            old_hash = old.get("hash")
+            old.clear()
+            old.update(merged)
+            if old_hash != merged["hash"] and by_hash.get(old_hash) is old:
+                del by_hash[old_hash]
+            by_plaid[merged["plaidId"]] = old
+            by_hash[merged["hash"]] = old
+            return "replaced", None
+
+    # plaidId is the only identity Plaid guarantees, and it was checked above.
+    # A hash collision at this point is therefore not a duplicate: it is a
+    # second genuine charge that happens to be identical in account, date,
+    # amount, and description (two coffees at one shop on one day). Dropping it
+    # as a duplicate, which is what a bare `hash in by_hash` test used to do,
+    # under-reported spend against a hard ceiling. Give it its own hash instead.
+    normalized["hash"] = settle_hash(normalized["hash"], by_hash)
+    normalized["id"] = "t-" + normalized["hash"][:12]
+    by_plaid[normalized["plaidId"]] = normalized
+    by_hash[normalized["hash"]] = normalized
+    return "added", normalized
+
+
+def item_snapshot(accounts, txns, charges, claimed):
+    """Freeze everything one item can change, so a failure rolls back clean.
+
+    Rollback beats keeping the half. Plaid advances an item's cursor only when
+    its whole sync succeeded, so a half-applied item gets re-fetched on the
+    next run either way. The half is not a saving, it is a hazard.
+    apply_credit_liability writes the new statement balance several lines
+    before it writes the payment status, so a mid-call failure leaves a fresh
+    statement on file still marked "paid" from the prior cycle. The balance
+    loop has the same shape: it stamps a new asOf per account as it goes, so a
+    failure partway leaves accounts.json carrying two different dates.
+
+    Rows are frozen as (row, copy) pairs because acct_by_id, by_hash, by_plaid
+    and other_feed all point at the same dict objects. Restoring has to happen
+    in place or those indexes go stale. charges and claimed are plain count
+    dicts, so a deep copy is the whole story there.
+    """
+    return {
+        "accounts": [(a, copy.deepcopy(a)) for a in accounts],
+        "txn_rows": [(t, copy.deepcopy(t)) for t in txns],
+        "txn_list": list(txns),
+        "charges": copy.deepcopy(charges),
+        "claimed": copy.deepcopy(claimed),
+    }
+
+
+def restore_item_snapshot(snap):
+    """Undo one item's mutations in place. Returns (txns, charges, claimed).
+
+    The caller rebuilds by_hash, by_plaid and other_feed from what comes back,
+    because a removal rebinds the list rather than mutating it.
+    """
+    for row, saved in snap["accounts"]:
+        row.clear()
+        row.update(saved)
+    for row, saved in snap["txn_rows"]:
+        row.clear()
+        row.update(saved)
+    return (list(snap["txn_list"]),
+            copy.deepcopy(snap["charges"]),
+            copy.deepcopy(snap["claimed"]))
+
+
+def sync_advice(codes):
+    """One line per kind of failure on file, so a timeout does not read as a
+    dead bank login."""
+    lines = []
+    others = codes - {REAUTH_CODE}
+    if REAUTH_CODE in codes:
+        lines.append("An item lost its bank login and needs a Plaid Link re-auth "
+                     "at the institution. No code change here reconnects it.")
+        if others:
+            lines.append("The rest failed for some other reason. Re-run to retry; "
+                         "a network or rate-limit error clears on its own.")
+    elif others:
+        lines.append("Re-run to retry. A network or rate-limit error clears on "
+                     "its own.")
+    return lines
+
+
+def shelf_reason(value):
+    """Render an item's `unavailable` marker as one line of prose.
+
+    Accepts the string form and the {"since", "reason"} form, because the
+    registry is hand-edited and both will be written.
+    """
+    if isinstance(value, dict):
+        since, reason = value.get("since"), value.get("reason")
+        return f"{since}: {reason}" if since and reason else (reason or since or "shelved")
+    return str(value)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    # Both credentials are read from the terminal or a pipe, never taken as an
+    # argv value. An argv secret is visible to any local process through ps for
+    # the life of the call and is written verbatim into shell history, where it
+    # outlives the session; a Plaid access token does not expire on its own, so
+    # a copy in ~/.zsh_history stays live indefinitely.
+    ap.add_argument("--exchange", action="store_true",
+                    help="exchange a public_token (read from the terminal) for an access_token")
+    ap.add_argument("--add-access-token", action="store_true",
+                    help="store an access_token, read from the terminal")
+    ap.add_argument("--item-name", help="label for the institution being added")
+    ap.add_argument("--add-link", action="store_true",
+                    help="connect a new institution through Plaid Hosted Link, no manual token copy")
+    ap.add_argument("--update-link", action="store_true",
+                    help="reconnect a registered item through Plaid Link update mode")
+    ap.add_argument("--select-accounts", action="store_true",
+                    help="with --update-link, reopen the account picker (the fix for NO_ACCOUNTS)")
+    ap.add_argument("--consent-liabilities", action="store_true",
+                    help="with --update-link, ask for Liabilities consent "
+                         "(the fix for ADDITIONAL_CONSENT_REQUIRED)")
+    ap.add_argument("--dry-run", action="store_true")
+    reject_argv_secret(sys.argv[1:])
+    args = ap.parse_args()
+
+    # Silently ignoring these would let a command that omits --update-link run
+    # a full ordinary sync and report success, having never opened the account
+    # picker the user asked for.
+    for flag, given in (("--select-accounts", args.select_accounts),
+                        ("--consent-liabilities", args.consent_liabilities)):
+        if given and not args.update_link:
+            ap.error(f"{flag} only means something with --update-link.")
+
+    cid, sec, penv = load_creds()
+    missing = [n for n, v in (("PLAID_CLIENT_ID", cid), ("PLAID_SECRET", sec)) if not v]
+    if missing:
+        setup_help(missing)
+        sys.exit(EXIT_NOT_CONFIGURED)
+    base = f"https://{penv}.plaid.com"
+    tokens = load_tokens()
+
+    # Register a new item from a public_token or an access_token.
+    if args.update_link:
+        sys.exit(run_update_link(base, cid, sec, tokens, args.item_name,
+                                 args.select_accounts,
+                                 consent_liabilities=args.consent_liabilities))
+
+    if args.add_link:
+        sys.exit(run_add_link(base, cid, sec, tokens, args.item_name))
+
+    if args.exchange or args.add_access_token:
+        if not args.item_name:
+            sys.exit("Pass --item-name to label this institution.")
+        # Checked before the credential is read, and before any exchange call.
+        # This ran after both, so re-registering an existing name prompted for a
+        # public_token, spent it on /item/public_token/exchange, and only then
+        # refused to save. A public_token is single use, so the credential was
+        # burned and the user had to walk the whole Link flow again.
+        if any(it.get("name") == args.item_name for it in tokens["items"]):
+            sys.exit(f"Item '{args.item_name}' already registered. Edit {TOKENS_PATH} to change it.")
+        if args.exchange:
+            public_token = read_secret("Plaid public_token")
+            try:
+                resp = plaid_post(base, cid, sec, "/item/public_token/exchange",
+                                  {"public_token": public_token})
+            except PlaidError as exc:
+                sys.exit(str(exc))
+            access_token = resp["access_token"]
+        else:
+            access_token = read_secret("Plaid access_token")
+        tokens["items"].append({"name": args.item_name, "accessToken": access_token,
+                                "cursor": None, "accountMap": {}})
+        save_tokens(tokens)
+        print(f"Registered item '{args.item_name}'. Run sd-fin-plaid-pull again to sync, "
+              "then fill its accountMap with the printed accounts.")
+        return
+
+    if not tokens["items"]:
+        print("No Plaid items registered. Add one with --add-access-token or --exchange.")
+        sys.exit(EXIT_NOT_CONFIGURED)
+
+    if not args.dry_run:
+        refusal = sync_write_refusal()
+        if refusal:
+            print(f"Refusing Plaid sync write: {refusal}.")
+            print("Before a pull, switch to main, update it with a fast-forward from origin/main, "
+                  "and commit or move any finance-data changes.")
+            sys.exit(EXIT_WRITE_REFUSED)
+
+    accounts = F.load("accounts.json")
+    acct_by_id = {a["id"]: a for a in accounts}
+    txns = F.load("transactions.json")
+    by_hash = {t["hash"]: t for t in txns}
+    by_plaid = {t["plaidId"]: t for t in txns if t.get("plaidId")}
+    charges, claimed = F.charge_index(txns), {}
+    other_feed = other_feed_index(txns)
+    r = F.rules()
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    added, modified, replaced, removed, balances_updated, statements_updated, unmapped = [], 0, 0, 0, 0, 0, []
+    refreshed = 0
+    skipped = []
+    shelved = []
+    orphan_maps = []
+    synced = 0
+    hard_stop = None
+    for item in tokens["items"]:
+        # A malformed entry is the case this isolation exists to survive, so
+        # read its label defensively. Indexing item["name"] in the handler is
+        # how the handler itself used to die.
+        name = (item.get("name") or "<unnamed item>") if isinstance(item, dict) \
+            else "<unnamed item>"
+
+        # An item the bank has refused outright is not a failure to retry. Left
+        # in the loop it fails every run, and a permanent red light is one
+        # nobody reads: the exit code says some figure is stale when the true
+        # state is that this feed does not exist and its account is maintained
+        # by hand. Shelving keeps the access_token and the accountMap for the
+        # day it comes back, which a delete would throw away.
+        if isinstance(item, dict) and item.get("unavailable"):
+            shelved.append((name, shelf_reason(item["unavailable"])))
+            continue
+
+        # A map entry pointing at an account id that accounts.json does not
+        # have is worse than it looks, and it used to pass in silence. The
+        # balance is dropped, every transaction on that account is dropped,
+        # and the sync cursor advances over them anyway, so Plaid never sends
+        # them again: the data is gone, not late. This is how a card carrying a
+        # real balance stayed invisible to net worth for weeks. Report it
+        # loudly; the repair is to add the row and clear that item's cursor.
+        item_orphans = []
+        if isinstance(item, dict):
+            for pid, acct_id in (item.get("accountMap") or {}).items():
+                if acct_id not in acct_by_id:
+                    item_orphans.append((name, pid, acct_id))
+        orphan_maps.extend(item_orphans)
+
+        snap = item_snapshot(accounts, txns, charges, claimed)
+        # refreshed belongs here with the rest. The rows it counts live in txns,
+        # which the snapshot restores, so leaving it out reported refreshes that
+        # were undone and flipped txn_changes on a phantom, which rewrites the
+        # file and suppresses the line saying nothing changed.
+        counts_before = (balances_updated, statements_updated,
+                         len(added), modified, replaced, removed, refreshed)
+        failed = False
+        try:
+            at = item["accessToken"]
+            amap = item.get("accountMap", {})
+
+            # Balances
+            bal = plaid_post(base, cid, sec, "/accounts/balance/get", {"access_token": at})
+            for pa in bal.get("accounts", []):
+                pid = pa["account_id"]
+                acct_id = amap.get(pid)
+                if not acct_id:
+                    unmapped.append((name, pid, pa.get("name"), pa.get("mask")))
+                    continue
+                if acct_id not in acct_by_id:
+                    continue
+                cur = pa.get("balances", {}).get("current")
+                if cur is None:
+                    cur = pa.get("balances", {}).get("available")
+                if cur is None:
+                    continue
+                acct = acct_by_id[acct_id]
+                acct["balance"] = round(-abs(cur) if acct["kind"] == "liability" else cur, 2)
+                acct["asOf"] = dt.date.today().isoformat()
+                balances_updated += 1
+
+            # Liabilities is a separate Plaid product and may incur separate access
+            # or billing. It is opt-in per Item in the local token registry. When
+            # enabled, it supplies statement-cycle facts that /accounts/balance/get
+            # does not contain. The flag alone is not enough: Plaid also wants
+            # per-Item consent from a Link session, so an Item linked for
+            # transactions only answers ADDITIONAL_CONSENT_REQUIRED until
+            # `--update-link --consent-liabilities` has run against it.
+            if item.get("liabilities"):
+                liabilities = plaid_post(base, cid, sec, "/liabilities/get", {"access_token": at})
+                for credit in liabilities.get("liabilities", {}).get("credit", []):
+                    acct_id = amap.get(credit.get("account_id"))
+                    account = acct_by_id.get(acct_id)
+                    if not account or account.get("type") != "credit-card":
+                        continue
+                    apply_credit_liability(account, credit, dt.date.today().isoformat())
+                    statements_updated += 1
+
+            # Transactions (incremental sync)
+            cursor = item.get("cursor")
+            while True:
+                payload = {"access_token": at}
+                if cursor:
+                    payload["cursor"] = cursor
+                sync = plaid_post(base, cid, sec, "/transactions/sync", payload)
+                # Removals are applied before adds, which is the order the
+                # pending-to-posted handoff needs. Plaid retires a pending
+                # transaction and issues the posted one under a new
+                # transaction_id; when the descriptor, date, and amount are
+                # unchanged (a gas fill, a grocery run) the two share a content
+                # hash, so clearing the pending row first is what leaves the
+                # posted one a free hash to land on. Adds ran first here, and the
+                # charge was lost.
+                for rm in sync.get("removed", []):
+                    removed += drop_plaid_row(
+                        rm.get("transaction_id"), txns, added, by_plaid, by_hash, other_feed
+                    )
+                for event in ("added", "modified"):
+                    for tx in sync.get(event, []):
+                        pid = tx["account_id"]
+                        acct_id = amap.get(pid)
+                        if not acct_id or acct_id not in acct_by_id:
+                            continue
+                        account = acct_by_id[acct_id]
+                        if account.get("role") == "business":
+                            continue
+                        try:
+                            status, rec = apply_plaid_transaction(
+                                tx,
+                                event,
+                                acct_id,
+                                account,
+                                r,
+                                name,
+                                now,
+                                by_plaid,
+                                by_hash,
+                                charges,
+                                claimed,
+                                other_feed,
+                            )
+                        except ValueError as exc:
+                            raise HardStop(str(exc)) from exc
+                        if status == "added":
+                            added.append(rec)
+                        elif status == "modified":
+                            modified += 1
+                        elif status == "replaced":
+                            replaced += 1
+                        elif status == "refreshed":
+                            refreshed += 1
+                cursor = sync.get("next_cursor", cursor)
+                if not sync.get("has_more"):
+                    break
+            if item_orphans:
+                # Holding the cursor is the whole repair. Advancing it here
+                # tells Plaid those transactions were consumed, and Plaid will
+                # not send them again -- for rows belonging to an account with
+                # no local row, that is permanent loss, not a delay. Reporting
+                # the condition while still advancing the cursor would keep
+                # destroying the data and merely narrate it. Everything else
+                # this item returned has already been applied; the next run
+                # replays the window and dedupes.
+                print(f"Held the sync cursor for '{name}': its map has an entry "
+                      "with no account row, and advancing would consume rows "
+                      "that cannot be stored.")
+            else:
+                item["cursor"] = cursor
+            synced += 1
+        # HardStop is checked first so the broad guard below cannot swallow it.
+        # A ledger collision stops the run; it does not skip one bank.
+        except HardStop as exc:
+            hard_stop = (name, str(exc))
+            failed = True
+        # A Plaid outage is not the only way one item takes down the run. A
+        # tokens entry with no accessToken raises KeyError. A 200 body that is
+        # not JSON raises JSONDecodeError. Both used to abort every remaining
+        # item, which is the behavior this isolation exists to remove.
+        # SystemExit and KeyboardInterrupt are not Exception, so Ctrl-C still
+        # stops.
+        except Exception as exc:  # noqa: BLE001
+            code = getattr(exc, "error_code", None)
+            detail = exc
+            if not isinstance(exc, PlaidError):
+                # Keep a genuine bug visible instead of filing it as a bank
+                # problem. A traceback prints no locals, so no token leaks.
+                print(f"Unexpected error syncing item '{name}':", file=sys.stderr)
+                traceback.print_exc()
+                detail = f"{type(exc).__name__}: {exc}"
+            skipped.append((name, detail, code))
+            failed = True
+
+        # Both failure paths land here. Roll the item back to where it started
+        # so nothing half-applied reaches disk, then rebuild the indexes that
+        # pointed into the rows just restored. unmapped is deliberately kept:
+        # it names accountMap entries you have to add, it never reaches a
+        # file, and dropping it would hide a config error behind a bank that
+        # fails every run.
+        if failed:
+            txns, charges, claimed = restore_item_snapshot(snap)
+            (balances_updated, statements_updated,
+             added_count, modified, replaced, removed, refreshed) = counts_before
+            # Truncation assumes `added` only grew during this item, but
+            # drop_plaid_row filters it in place, so a removal can shorten it.
+            # Unreachable today: it would take a Plaid transaction_id added
+            # under one item and removed under another, and ids do not cross
+            # items. Worth knowing before anyone shares `added` more widely.
+            del added[added_count:]
+            by_hash = {t["hash"]: t for t in txns}
+            by_plaid = {t["plaidId"]: t for t in txns if t.get("plaidId")}
+            for rec in added:
+                by_hash[rec["hash"]] = rec
+                by_plaid[rec["plaidId"]] = rec
+            other_feed = other_feed_index(txns)
+        if hard_stop:
+            break
+    print(f"Balances updated: {balances_updated}. Statements updated: {statements_updated}. "
+          f"New transactions: {len(added)}. "
+          f"Modified: {modified}. Removed: {removed}.")
+    if refreshed:
+        print(f"{refreshed} row(s) had their pending flag refreshed by a replayed add.")
+    if replaced:
+        print(f"{replaced} already carried by another feed (same account, date, and amount); "
+              "the Plaid row replaced it and kept its category and household flag.")
+    if unmapped:
+        print("\nUnmapped Plaid accounts (add these to the item's accountMap in "
+              f"{TOKENS_PATH}):")
+        for name, pid, pname, mask in unmapped:
+            print(f"  [{name}] {pid}  {pname} ****{mask}")
+        print("Map each to an acct-* id from data/accounts.json, e.g. \"" + pid + "\": \"acct-mybank-checking\"")
+    if orphan_maps:
+        print(f"\nMapped to an account that accounts.json does not have "
+              f"({len(orphan_maps)}):")
+        for name, pid, acct_id in orphan_maps:
+            print(f"  [{name}] {pid} -> {acct_id}")
+        print("Balances and transactions for these were dropped and the cursor "
+              "advanced past them. Add the row, clear that item's cursor in "
+              f"{TOKENS_PATH}, and re-run to recover the history.")
+    total = len(tokens["items"]) - len(shelved)
+    if shelved:
+        print(f"\nShelved items ({len(shelved)}), not attempted and not counted "
+              f"as failures:")
+        for name, reason in shelved:
+            print(f"  [{name}] {reason}")
+        print("Their accounts are maintained by hand. Clear the \"unavailable\" "
+              "marker in the registry to put one back in the rotation.")
+    if skipped:
+        if synced:
+            print(f"\nSkipped items ({len(skipped)} of {total}; the other items synced):")
+        else:
+            print(f"\nEvery item failed ({total} of {total}). Nothing refreshed:")
+        for name, exc, _code in skipped:
+            print(f"  [{name}] {exc}")
+        print("Each skipped item rolled back to where it started, so nothing "
+              "half-synced reaches disk.")
+        for line in sync_advice({c for _n, _e, c in skipped}):
+            print(line)
+        if not synced:
+            print("Balances and statements on file are as old as the last good run. "
+                  "Do not read a net-worth snapshot from this run as today's number.")
+
+    if hard_stop:
+        stop_name, reason = hard_stop
+        print(f"\nStopped on item [{stop_name}]: {reason}")
+        print("Refused to write anything, including the items that synced before "
+              "it. Fix this, then re-run.")
+        sys.exit(1)
+
+    # refreshed belongs in the gate. A pending flag cleared on a replay is a
+    # change to the ledger like any other, and it is the only change a clean
+    # cursor-reset replay produces. Without it the file went unwritten while
+    # the cursor advanced past the refresh, making the stale flag permanent.
+    txn_changes = bool(added or modified or replaced or removed or refreshed)
+
+    if args.dry_run:
+        # Dry run reports the same verdict a real run would, so a health probe
+        # cannot read a total failure as a green light.
+        print("Dry run, nothing written.")
+        if skipped or orphan_maps:
+            sys.exit(EXIT_ITEM_FAILED)
+        return
+
+    # The three writes are three separate os.replace calls, so a stop partway
+    # through leaves the earlier ones on disk. Nothing here makes them one
+    # transaction, so the run at least says which ones landed rather than
+    # claiming a clean write or a clean refusal.
+    written = []
+    try:
+        if txn_changes:
+            combined = txns + added
+            combined.sort(key=lambda t: (t["date"], t["accountId"]))
+            F.save("transactions.json", combined)
+            written.append("transactions.json")
+        F.save("accounts.json", accounts)
+        written.append("accounts.json")
+        save_tokens(tokens)
+        written.append("sync cursors")
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        if written:
+            print("Write stopped partway. Landed first: " + ", ".join(written))
+            print("The rest did not. Re-run before trusting the dashboard.")
+        else:
+            print("Write failed. Nothing landed.")
+        sys.exit(1)
+
+    # Say what was written, not what a clean run would have written. A rolled
+    # back item leaves no balance and no cursor behind, so these counts are the
+    # whole truth about the run.
+    print(f"Wrote {', '.join(written[:-1])}. Refreshed sync cursors for {synced} "
+          f"of {total} items.")
+    if not txn_changes:
+        print("transactions.json was left alone: no transaction changed.")
+    if skipped or orphan_maps:
+        # An orphaned map is a data-loss condition, not a cosmetic warning, and
+        # ~/scripts/finance-dashboard-open.sh only shows this run's log when the
+        # exit code is nonzero. Exiting 0 here printed the warning into a file
+        # nobody opens and then opened the dashboard as if all were well.
+        sys.exit(EXIT_ITEM_FAILED)
+    print("Run scripts/sd-fin-report next.")
+
+if __name__ == "__main__":
+    main()

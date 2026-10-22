@@ -1,0 +1,19 @@
+.env
+.env.*
+*.secret
+*.key
+*.pem
+secrets/
+.DS_Store
+__pycache__/
+*.pyc
+
+# Plaid access tokens and sync cursors: local only, never commit
+registry/plaid-tokens.json
+
+# Atomic-write temp files
+data/**/*.tmp
+
+# Marker the packaging script writes so a later --force knows it created
+# this directory. Internal to packaging, not part of the tracker.
+.sd-fin-package-starter-output

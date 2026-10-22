@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "budget.schema.json",
+  "title": "Budget",
+  "description": "Income, fixed costs, per-category monthly ceilings, and goals. The single config the finance report reads against transactions and accounts.",
+  "type": "object",
+  "required": ["currency", "goals", "settings"],
+  "properties": {
+    "currency": { "type": "string", "default": "USD" },
+    "monthlyTakeHomeIncome": { "type": ["number", "null"] },
+    "incomeNote": { "type": "string" },
+    "payCadence": { "type": ["string", "null"], "description": "weekly, biweekly, semimonthly, monthly." },
+    "paycheckTakeHome": { "type": ["number", "null"], "description": "Take-home per paycheck." },
+    "nextPayday": { "type": ["string", "null"], "format": "date" },
+    "incomeAllocations": {
+      "type": "array",
+      "description": "Where each paycheck is split. Amounts are per check.",
+      "items": {
+        "type": "object",
+        "required": ["accountId", "amount"],
+        "properties": {
+          "accountId": { "type": "string" },
+          "amount": { "type": "number" },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "asOf": { "type": "string", "format": "date" },
+    "incomeSchedule": {
+      "type": "array",
+      "description": "Known future changes to income, mirroring fixedCosts[].schedule. The report uses the latest entry whose effective date is on or before the reporting month. A null paycheckTakeHome or monthlyTakeHomeIncome means income is unknown from that date (the cliff); the report then shows runway and, within 45 days, an alert.",
+      "items": {
+        "type": "object",
+        "required": ["effective"],
+        "properties": {
+          "effective": { "type": "string", "format": "date" },
+          "paycheckTakeHome": { "type": ["number", "null"] },
+          "monthlyTakeHomeIncome": { "type": ["number", "null"] },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "fixedCosts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "cadence"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "amount": { "type": ["number", "null"] },
+          "cadence": { "enum": ["monthly", "weekly", "biweekly", "quarterly", "annual"] },
+          "accountId": { "type": ["string", "null"] },
+          "dueDayOfMonth": {
+            "type": ["integer", "null"],
+            "minimum": -1,
+            "maximum": 31,
+            "description": "Day of the month this cost is due. -1 means the last day of the month. A day past the end of a short month clamps to that month's last day. Absent or null means the due date is untracked, and the cost is left out of the cash-position obligations rather than guessed at."
+          },
+          "clearingDays": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "description": "How many days after the due date the payment typically lands. Bounds the window the reporter searches for a settling transaction before calling the cost outstanding. Defaults to 4 when absent."
+          },
+          "schedule": {
+            "type": "array",
+            "description": "Known future changes to this cost. The report uses the latest entry whose effective date is on or before the reporting month.",
+            "items": {
+              "type": "object",
+              "required": ["effective", "amount"],
+              "properties": {
+                "effective": { "type": "string", "format": "date" },
+                "amount": { "type": "number" },
+                "note": { "type": "string" }
+              }
+            }
+          },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "categoryBudgets": {
+      "type": "object",
+      "additionalProperties": { "type": ["number", "null"] }
+    },
+    "categoryBudgetsNote": { "type": "string" },
+    "goals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "type"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "type": { "enum": ["cashflow-guardrail", "debt-payoff", "pay-in-full", "savings", "spending-limit", "contribution-limit"] },
+          "priority": { "type": ["integer", "null"] },
+          "accountIds": { "type": "array", "items": { "type": "string" } },
+          "startingBalance": { "type": ["number", "null"] },
+          "targetBalance": { "type": ["number", "null"] },
+          "targetAmount": { "type": ["number", "null"] },
+          "annualLimit": { "type": ["number", "null"], "description": "For contribution-limit: the year's contribution ceiling (e.g. the IRS Roth IRA limit)." },
+          "contributedYearToDate": { "type": ["number", "null"], "description": "For contribution-limit: hand-maintained running total. Not derived from any account balance, which moves with the market and isn't a proxy for contributions. Update it yourself each time you actually transfer money in." },
+          "contributionYear": { "type": ["integer", "null"], "description": "For contribution-limit: the calendar year contributedYearToDate applies to, so a stale figure from last year is visible rather than silently carried forward." },
+          "targetOptional": { "type": "boolean", "default": false, "description": "Suppress the missing-input nag for a savings goal that has no fixed target by design." },
+          "trackSurplus": { "type": "boolean", "default": false, "description": "Report the monthly surplus added rather than progress toward a fixed target." },
+          "coverFromAccountIds": { "type": "array", "items": { "type": "string" }, "description": "For pay-in-full goals: the cash accounts that must cover the card balances." },
+          "targetDate": { "type": ["string", "null"], "format": "date" },
+          "target": { "type": ["number", "null"] },
+          "comparator": { "type": ["string", "null"] },
+          "basis": { "type": ["string", "null"], "description": "For cashflow-guardrail: 'spendable-after-autosave' measures spend against the checking allocation annualized minus fixed costs, rather than total take-home." },
+          "note": { "type": "array", "items": { "type": "string" }, "description": "Short scannable facts about this goal, one per bullet. Not a narrative paragraph." }
+        }
+      }
+    },
+    "settings": {
+      "type": "object",
+      "properties": {
+        "monthStart": { "type": "integer", "default": 1 },
+        "alertOnDeficit": { "type": "boolean", "default": true },
+        "alertOnCategoryOverage": { "type": "boolean", "default": true },
+        "sidelinedAccountIds": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

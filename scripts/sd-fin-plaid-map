@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""sd-fin-plaid-map — map one Plaid account to an acct-* id in registry/plaid-tokens.json.
+
+The puller prints "Unmapped Plaid accounts (add these to the item's accountMap ...)".
+That file holds live Plaid access tokens, so nobody (and no agent) should open it to
+edit by hand. This does the one edit and nothing else, and never prints the file.
+
+  scripts/sd-fin-plaid-map ITEM PLAID_ACCOUNT_ID ACCT_ID            dry run: says what it would do
+  scripts/sd-fin-plaid-map ITEM PLAID_ACCOUNT_ID ACCT_ID --apply    do it
+
+ITEM is the item name as the puller prints it in brackets ([mybank] -> mybank).
+PLAID_ACCOUNT_ID is the long id the puller prints. ACCT_ID must exist in data/accounts.json.
+
+It refuses to remap a Plaid account that already has a mapping, and to map one acct-*
+id from two Plaid accounts (that would count the account twice). Before writing it
+copies the registry to registry/plaid-tokens.json.bak-<timestamp> (mode 0600, covered
+by the registry/plaid-tokens* ignore rule, which it checks). It writes the file the way the
+puller does (indent 2, mode 0600, temp file then rename) and re-reads the result to prove
+that the one accountMap entry is the only difference.
+
+Output carries the item name, the Plaid account id and the acct id. Never a token.
+Exit 0: done (or a dry run, or already mapped exactly so). Exit 2: refused.
+"""
+
+import argparse
+import copy
+import json
+import os
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def refuse(msg):
+    print(f"sd-fin-plaid-map: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def load_json(path, what):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        refuse(f"{what} not found")
+    except (OSError, ValueError):
+        refuse(f"{what} could not be read as JSON")  # never echo the parser's message: it can quote content
+
+
+def write_registry(path, obj):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
+def backup_is_ignored(root, backup):
+    """True when git ignores the backup path, or when this is not a git work tree at all."""
+    inside = subprocess.run(["git", "-C", root, "rev-parse", "--is-inside-work-tree"],
+                            capture_output=True, text=True)
+    if inside.returncode != 0:
+        return True
+    rel = os.path.relpath(backup, root)
+    return subprocess.run(["git", "-C", root, "check-ignore", "-q", rel]).returncode == 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("item")
+    ap.add_argument("plaid_account_id")
+    ap.add_argument("acct_id")
+    ap.add_argument("--apply", action="store_true", help="write the change (default is a dry run)")
+    ap.add_argument("--root", default=ROOT, help=argparse.SUPPRESS)  # tests point this at a temp tree
+    a = ap.parse_args()
+
+    pid, acct = a.plaid_account_id.strip(), a.acct_id.strip()
+    if not pid or any(c.isspace() for c in pid):
+        refuse("the Plaid account id is empty or contains whitespace")
+
+    tokens_path = os.path.join(a.root, "registry", "plaid-tokens.json")
+    accounts = load_json(os.path.join(a.root, "data", "accounts.json"), "data/accounts.json")
+    known = {r.get("id") for r in accounts if isinstance(r, dict)}
+    if acct not in known:
+        refuse(f"{acct} is not an account in data/accounts.json. Add the account first, then map it.")
+
+    registry = load_json(tokens_path, "registry/plaid-tokens.json")
+    items = registry.get("items") if isinstance(registry, dict) else None
+    if not isinstance(items, list):
+        refuse("registry/plaid-tokens.json does not have the expected {\"items\": [...]} shape")
+    names = [i.get("name") for i in items if isinstance(i, dict)]
+    target = next((i for i in items if isinstance(i, dict) and i.get("name") == a.item), None)
+    if target is None:
+        refuse(f"no item named {a.item!r}. Items: {', '.join(str(n) for n in names)}")
+
+    for i in items:
+        amap = i.get("accountMap") or {}
+        if pid in amap:
+            if i is target and amap[pid] == acct:
+                print(f"[{a.item}] {pid} is already mapped to {acct}. Nothing to do.")
+                return 0
+            refuse(f"that Plaid account is already mapped (item {i.get('name')!r}, to {amap[pid]}). "
+                   "Remapping is a deliberate hand edit; this tool will not do it.")
+        if acct in amap.values():
+            refuse(f"{acct} is already mapped from another Plaid account in item {i.get('name')!r}. "
+                   "Mapping it twice would count the account twice.")
+
+    if not a.apply:
+        print(f"Dry run. Would map [{a.item}] {pid} -> {acct}. Re-run with --apply to write it.")
+        return 0
+
+    backup = f"{tokens_path}.bak-{time.strftime('%Y%m%d%H%M%S')}"
+    if not backup_is_ignored(a.root, backup):
+        refuse("the backup path is not git-ignored; refusing to leave a token copy git could pick up")
+    before = copy.deepcopy(registry)
+    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as out, open(tokens_path, "rb") as src:
+        out.write(src.read())
+
+    target.setdefault("accountMap", {})[pid] = acct
+    write_registry(tokens_path, registry)
+
+    after = load_json(tokens_path, "registry/plaid-tokens.json")
+    expected = copy.deepcopy(before)
+    for i in expected["items"]:
+        if i.get("name") == a.item:
+            i.setdefault("accountMap", {})[pid] = acct
+    if after != expected:
+        os.replace(backup, tokens_path)
+        os.chmod(tokens_path, 0o600)
+        refuse("the written file differs from the intended one in more than the one mapping; restored the backup")
+    mode = oct(os.stat(tokens_path).st_mode & 0o777)[2:]
+    n = len(next(i for i in after["items"] if i.get("name") == a.item)["accountMap"])
+    print(f"Mapped [{a.item}] {pid} -> {acct}. Item now has {n} mapped accounts. File mode {mode}. "
+          f"Backup: {os.path.relpath(backup, a.root)}")
+    print("The next pull starts updating that account's balance. Delete the backup once you have checked.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

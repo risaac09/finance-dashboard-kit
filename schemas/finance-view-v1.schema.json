@@ -1,0 +1,571 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "finance-view-v1.schema.json",
+  "title": "Finance View v1",
+  "description": "Private read contract emitted by scripts/sd-fin-report for a local Today and Spending interface. stack-data remains the calculation authority.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "generatedAt",
+    "reportingMonth",
+    "currency",
+    "source",
+    "freshness",
+    "coverageGaps",
+    "accounts",
+    "monthlyPlan",
+    "cashPosition",
+    "pacing",
+    "netWorth",
+    "runway",
+    "categories",
+    "goals",
+    "alerts",
+    "accountActions",
+    "staleFacts",
+    "transactions"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "finance-view-v1" },
+    "generatedAt": { "type": "string", "format": "date-time" },
+    "reportingMonth": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}$" },
+    "currency": { "type": "string" },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reporter", "calculationAuthority"],
+      "properties": {
+        "reporter": { "const": "scripts/sd-fin-report" },
+        "calculationAuthority": { "const": "stack-data" }
+      }
+    },
+    "freshness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["thresholdDays", "transactions", "accounts"],
+      "properties": {
+        "thresholdDays": { "type": "integer", "minimum": 0 },
+        "transactions": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "latestDate",
+            "ageDays",
+            "transactionCount",
+            "reportingMonthCount"
+          ],
+          "properties": {
+            "status": { "enum": ["current", "stale", "missing"] },
+            "latestDate": { "$ref": "#/$defs/dateOrNull" },
+            "ageDays": { "$ref": "#/$defs/nonnegativeIntegerOrNull" },
+            "transactionCount": { "type": "integer", "minimum": 0 },
+            "reportingMonthCount": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "accounts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "oldestAsOf",
+            "newestAsOf",
+            "staleCount",
+            "missingCount",
+            "items"
+          ],
+          "properties": {
+            "status": { "enum": ["current", "stale", "missing"] },
+            "oldestAsOf": { "$ref": "#/$defs/dateOrNull" },
+            "newestAsOf": { "$ref": "#/$defs/dateOrNull" },
+            "staleCount": { "type": "integer", "minimum": 0 },
+            "missingCount": { "type": "integer", "minimum": 0 },
+            "items": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/accountFreshness" }
+            }
+          }
+        }
+      }
+    },
+    "coverageGaps": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/coverageGap" }
+    },
+    "accounts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/accountSummary" }
+    },
+    "monthlyPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "statedIncome",
+        "incomeKnown",
+        "paycheckTakeHome",
+        "fixedCosts",
+        "savingsTarget",
+        "availableAfterFixedCosts",
+        "spendingCeiling",
+        "safeToSpend",
+        "observedIncome",
+        "grossSpend",
+        "rawSpend",
+        "personalSpend",
+        "personalAdjustment",
+        "observedNet",
+        "plannedSurplus",
+        "daysElapsed",
+        "daysRemaining",
+        "daysInMonth",
+        "fixedCostItems",
+        "payCadence",
+        "nextPayday",
+        "perCheckToChecking",
+        "perCheckToSavings",
+        "monthlyToChecking",
+        "monthlyToSavings"
+      ],
+      "properties": {
+        "status": { "enum": ["empty", "on-track", "over-budget", "observed-surplus", "observed-deficit"] },
+        "statedIncome": { "$ref": "#/$defs/amountOrNull" },
+        "incomeKnown": { "type": "boolean" },
+        "paycheckTakeHome": { "$ref": "#/$defs/amountOrNull" },
+        "fixedCosts": { "type": "number" },
+        "savingsTarget": { "type": "number" },
+        "availableAfterFixedCosts": { "$ref": "#/$defs/amountOrNull" },
+        "spendingCeiling": { "$ref": "#/$defs/amountOrNull" },
+        "safeToSpend": { "$ref": "#/$defs/amountOrNull" },
+        "observedIncome": { "type": "number" },
+        "grossSpend": { "type": "number" },
+        "rawSpend": { "type": "number" },
+        "personalSpend": { "type": "number" },
+        "personalAdjustment": { "type": "number" },
+        "observedNet": { "type": "number" },
+        "plannedSurplus": { "$ref": "#/$defs/amountOrNull" },
+        "daysElapsed": { "type": "integer", "minimum": 0 },
+        "daysRemaining": { "type": "integer", "minimum": 0 },
+        "daysInMonth": { "type": "integer", "minimum": 28, "maximum": 31 },
+        "fixedCostItems": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/fixedCost" }
+        },
+        "payCadence": { "type": ["string", "null"] },
+        "nextPayday": { "$ref": "#/$defs/dateOrNull" },
+        "perCheckToChecking": { "type": "number" },
+        "perCheckToSavings": { "type": "number" },
+        "monthlyToChecking": { "$ref": "#/$defs/amountOrNull" },
+        "monthlyToSavings": { "$ref": "#/$defs/amountOrNull" }
+      }
+    },
+    "pacing": {
+      "type": "object",
+      "description": "The monthly spending ceiling projected onto the days still to cover. Rolling: every refresh divides what is left of monthlyPlan.safeToSpend by the days remaining including today, so overspending shrinks the next day's number and underspending grows it. Weeks are Monday to Sunday, clamped to the reporting month because the ceiling is monthly.",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "daysLeftIncludingToday",
+        "dailyBudget",
+        "flatDailyPace",
+        "weekStart",
+        "weekEnd",
+        "weekDaysInMonth",
+        "daysLeftInWeek",
+        "weeklyBudgetRemaining",
+        "weeklyRate",
+        "spentThisWeek",
+        "spentToday"
+      ],
+      "properties": {
+        "status": { "enum": ["no-income", "closed", "over", "tight", "comfortable"] },
+        "daysLeftIncludingToday": { "type": "integer", "minimum": 0 },
+        "dailyBudget": { "$ref": "#/$defs/amountOrNull" },
+        "flatDailyPace": { "$ref": "#/$defs/amountOrNull" },
+        "weekStart": { "$ref": "#/$defs/dateOrNull" },
+        "weekEnd": { "$ref": "#/$defs/dateOrNull" },
+        "weekDaysInMonth": { "type": "integer", "minimum": 0, "maximum": 7 },
+        "daysLeftInWeek": { "type": "integer", "minimum": 0, "maximum": 7 },
+        "weeklyBudgetRemaining": { "$ref": "#/$defs/amountOrNull" },
+        "weeklyRate": { "$ref": "#/$defs/amountOrNull" },
+        "spentThisWeek": { "type": "number" },
+        "spentToday": { "type": "number" }
+      }
+    },
+    "netWorth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "personalAssets",
+        "personalLiabilities",
+        "personalNetWorth",
+        "shared",
+        "sidelined",
+        "business",
+        "liquidPersonalCash",
+        "investmentAssets",
+        "creditLiabilities",
+        "totalPicture"
+      ],
+      "properties": {
+        "personalAssets": { "type": "number", "minimum": 0 },
+        "personalLiabilities": { "type": "number", "maximum": 0 },
+        "personalNetWorth": { "type": "number" },
+        "shared": { "type": "number" },
+        "sidelined": { "type": "number" },
+        "business": { "type": "number" },
+        "liquidPersonalCash": { "type": "number" },
+        "investmentAssets": { "type": "number", "minimum": 0 },
+        "creditLiabilities": { "type": "number", "maximum": 0 },
+        "totalPicture": { "type": "number" }
+      }
+    },
+    "cashPosition": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Liquid cash against obligations already promised elsewhere. The monthly plan subtracts rent and the savings target from income; this subtracts them from the balance, so a rent check that is committed but has not left yet stops inflating what looks spendable. Two horizons: before the next payday, and across every obligation known within horizonDays.",
+      "required": [
+        "asOf",
+        "liquidCash",
+        "nextPayday",
+        "daysToNextPayday",
+        "horizonDays",
+        "obligations",
+        "committedBeforeNextPayday",
+        "committedInHorizon",
+        "freeBeforeNextPayday",
+        "freeAfterUpcoming",
+        "unknownObligationCount"
+      ],
+      "properties": {
+        "asOf": { "type": "string", "format": "date" },
+        "liquidCash": { "type": "number" },
+        "nextPayday": { "$ref": "#/$defs/dateOrNull" },
+        "daysToNextPayday": { "$ref": "#/$defs/nonnegativeIntegerOrNull" },
+        "horizonDays": { "type": "integer" },
+        "obligations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "One claim on cash. Deliberately carries no accountId: the dashboard's public-view scrubber strips that key name recursively, so it would arrive missing rather than absent by design.",
+            "required": ["id", "name", "kind", "amount", "dueDate", "status", "clearedOn", "beforeNextPayday"],
+            "properties": {
+              "id": { "type": "string" },
+              "name": { "type": "string" },
+              "kind": { "enum": ["fixed-cost", "card-statement"] },
+              "amount": { "$ref": "#/$defs/amountOrNull" },
+              "dueDate": { "$ref": "#/$defs/dateOrNull" },
+              "status": {
+                "enum": ["scheduled", "cleared", "outstanding", "unknown"],
+                "description": "scheduled: due ahead, not yet paid. cleared: a settling payment was matched. outstanding: due date passed with nothing matched. unknown: a statement whose payment status cannot be confirmed, excluded from the committed totals and counted in unknownObligationCount instead of being treated as zero."
+              },
+              "clearedOn": { "$ref": "#/$defs/dateOrNull" },
+              "beforeNextPayday": { "type": "boolean" }
+            }
+          }
+        },
+        "committedBeforeNextPayday": { "$ref": "#/$defs/amountOrNull" },
+        "committedInHorizon": { "type": "number" },
+        "freeBeforeNextPayday": { "$ref": "#/$defs/amountOrNull" },
+        "freeAfterUpcoming": { "type": "number" },
+        "unknownObligationCount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "runway": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["incomeCliffDate", "liquidCash", "postCliffMonthlyBurn", "months"],
+      "properties": {
+        "incomeCliffDate": { "$ref": "#/$defs/dateOrNull" },
+        "liquidCash": { "type": "number" },
+        "postCliffMonthlyBurn": { "$ref": "#/$defs/amountOrNull" },
+        "months": { "type": ["number", "null"] }
+      }
+    },
+    "categories": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/categoryProgress" }
+    },
+    "goals": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/goal" }
+    },
+    "alerts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/alert" }
+    },
+    "accountActions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/accountAction" }
+    },
+    "staleFacts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/staleFact" }
+    },
+    "transactions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/transaction" }
+    }
+  },
+  "$defs": {
+    "amountOrNull": { "type": ["number", "null"] },
+    "dateOrNull": {
+      "oneOf": [
+        { "type": "string", "format": "date" },
+        { "type": "null" }
+      ]
+    },
+    "nonnegativeIntegerOrNull": {
+      "oneOf": [
+        { "type": "integer", "minimum": 0 },
+        { "type": "null" }
+      ]
+    },
+    "accountFreshness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["accountId", "accountName", "asOf", "ageDays", "status"],
+      "properties": {
+        "accountId": { "type": "string" },
+        "accountName": { "type": "string" },
+        "asOf": { "type": ["string", "null"] },
+        "ageDays": { "$ref": "#/$defs/nonnegativeIntegerOrNull" },
+        "status": { "enum": ["current", "stable", "stale", "missing", "invalid"] }
+      }
+    },
+    "accountSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "accountId",
+        "name",
+        "institution",
+        "kind",
+        "type",
+        "role",
+        "balance",
+        "asOf",
+        "freshnessStatus",
+        "includeInNetWorth",
+        "includeInSpending",
+        "classification"
+      ],
+      "properties": {
+        "accountId": { "type": "string" },
+        "name": { "type": "string" },
+        "institution": { "type": ["string", "null"] },
+        "kind": { "enum": ["asset", "liability"] },
+        "type": { "enum": ["checking", "savings", "credit-card", "loan", "investment", "external"] },
+        "role": { "enum": ["personal", "shared", "sidelined", "business"] },
+        "balance": { "type": "number" },
+        "statementBalance": { "$ref": "#/$defs/amountOrNull" },
+        "statementAmountDue": { "$ref": "#/$defs/amountOrNull" },
+        "statementClosingDate": { "type": ["string", "null"] },
+        "statementDueDate": { "type": ["string", "null"] },
+        "statementPaymentStatus": { "enum": ["paid", "scheduled", "unpaid", "unknown", null] },
+        "statementStatusAsOf": { "type": ["string", "null"] },
+        "lastPaymentAmount": { "$ref": "#/$defs/amountOrNull" },
+        "lastPaymentDate": { "type": ["string", "null"] },
+        "asOf": { "type": ["string", "null"] },
+        "freshnessStatus": { "enum": ["current", "stable", "stale", "missing", "invalid"] },
+        "includeInNetWorth": { "type": "boolean" },
+        "includeInSpending": { "type": "boolean" },
+        "classification": { "enum": ["spending", "net-worth-only", "excluded"] }
+      }
+    },
+    "coverageGap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "name", "message", "scope"],
+      "properties": {
+        "code": { "type": "string" },
+        "name": { "type": "string" },
+        "message": { "type": "string" },
+        "scope": { "enum": ["transactions", "accounts", "budget"] },
+        "accountId": { "type": "string" }
+      }
+    },
+    "fixedCost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "amount", "upcomingChange"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "amount": { "type": "number" },
+        "upcomingChange": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["effective", "amount", "spendingCeilingAfterChange", "note"],
+              "properties": {
+                "effective": { "type": "string", "format": "date" },
+                "amount": { "type": "number" },
+                "spendingCeilingAfterChange": { "$ref": "#/$defs/amountOrNull" },
+                "note": { "type": ["string", "null"] }
+              }
+            },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "categoryProgress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "category",
+        "rawSpend",
+        "personalSpend",
+        "ceiling",
+        "remaining",
+        "percentUsed",
+        "expectedSpendToDate",
+        "overage",
+        "status"
+      ],
+      "properties": {
+        "category": { "type": "string" },
+        "rawSpend": { "type": "number" },
+        "personalSpend": { "type": "number" },
+        "ceiling": { "$ref": "#/$defs/amountOrNull" },
+        "remaining": { "$ref": "#/$defs/amountOrNull" },
+        "percentUsed": { "type": ["number", "null"] },
+        "expectedSpendToDate": { "$ref": "#/$defs/amountOrNull" },
+        "overage": { "$ref": "#/$defs/amountOrNull" },
+        "status": { "enum": ["no-ceiling", "within", "over-pace", "over-ceiling"] }
+      }
+    },
+    "goal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "type",
+        "status",
+        "currentAmount",
+        "targetAmount",
+        "remainingAmount",
+        "monthlyTarget",
+        "projectedAmount",
+        "note"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "type": { "type": "string" },
+        "status": { "type": "string" },
+        "currentAmount": { "$ref": "#/$defs/amountOrNull" },
+        "targetAmount": { "$ref": "#/$defs/amountOrNull" },
+        "remainingAmount": { "$ref": "#/$defs/amountOrNull" },
+        "monthlyTarget": { "$ref": "#/$defs/amountOrNull" },
+        "projectedAmount": { "$ref": "#/$defs/amountOrNull" },
+        "currentBalanceAmount": { "$ref": "#/$defs/amountOrNull" },
+        "statementAmountDue": { "$ref": "#/$defs/amountOrNull" },
+        "note": { "type": ["array", "null"], "items": { "type": "string" } }
+      }
+    },
+    "alert": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "severity", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "severity": { "enum": ["info", "warning", "urgent"] },
+        "message": { "type": "string" },
+        "accountId": { "type": "string" }
+      }
+    },
+    "accountAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "accountId",
+        "accountName",
+        "action",
+        "status",
+        "message",
+        "balance",
+        "minimumPayment",
+        "autopay",
+        "dueDate",
+        "daysUntilDue"
+      ],
+      "properties": {
+        "accountId": { "type": "string" },
+        "accountName": { "type": "string" },
+        "action": { "enum": ["refresh-balance", "refresh-due-date", "refresh-statement", "review-payment", "make-payment", "redirect-spending"] },
+        "status": { "enum": ["needed", "upcoming", "urgent"] },
+        "message": { "type": "string" },
+        "balance": { "type": "number" },
+        "statementBalance": { "$ref": "#/$defs/amountOrNull" },
+        "statementAmountDue": { "$ref": "#/$defs/amountOrNull" },
+        "statementPaymentStatus": { "enum": ["paid", "scheduled", "unpaid", "unknown", null] },
+        "minimumPayment": { "$ref": "#/$defs/amountOrNull" },
+        "autopay": { "type": ["boolean", "null"] },
+        "dueDate": { "type": ["string", "null"] },
+        "daysUntilDue": { "type": ["integer", "null"] }
+      }
+    },
+    "staleFact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "field", "status", "asOf", "ageDays", "message"],
+      "properties": {
+        "scope": { "enum": ["transactions", "account"] },
+        "accountId": { "type": "string" },
+        "field": { "enum": ["latestDate", "balance", "dueDate", "statementDueDate", "statementPaymentStatus"] },
+        "status": { "enum": ["stale", "missing", "invalid"] },
+        "asOf": { "type": ["string", "null"] },
+        "ageDays": { "$ref": "#/$defs/nonnegativeIntegerOrNull" },
+        "message": { "type": "string" }
+      }
+    },
+    "transaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "date",
+        "accountId",
+        "accountName",
+        "description",
+        "merchant",
+        "searchText",
+        "amount",
+        "personalAmount",
+        "spendingImpact",
+        "category",
+        "subcategory",
+        "kind",
+        "transfer",
+        "shared",
+        "personalShare",
+        "source"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "date": { "type": "string", "format": "date" },
+        "accountId": { "type": "string" },
+        "accountName": { "type": "string" },
+        "description": { "type": "string" },
+        "merchant": { "type": "string" },
+        "searchText": { "type": "string" },
+        "amount": { "type": "number" },
+        "personalAmount": { "type": "number" },
+        "spendingImpact": { "type": "number" },
+        "category": { "type": "string" },
+        "subcategory": { "type": ["string", "null"] },
+        "kind": { "enum": ["spend", "refund", "income", "transfer"] },
+        "transfer": { "type": "boolean" },
+        "shared": { "type": "boolean" },
+        "personalShare": { "enum": [0.5, 1.0] },
+        "source": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

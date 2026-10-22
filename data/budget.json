@@ -1,0 +1,16 @@
+{
+  "currency": "USD",
+  "monthlyTakeHomeIncome": null,
+  "incomeNote": "Fill in once you know your typical take-home pay and how often it lands.",
+  "payCadence": null,
+  "paycheckTakeHome": null,
+  "nextPayday": null,
+  "incomeAllocations": [],
+  "asOf": "2026-01-01",
+  "incomeSchedule": [],
+  "fixedCosts": [],
+  "categoryBudgets": {},
+  "categoryBudgetsNote": "Add ceilings per category once you've tracked a month or two of actuals.",
+  "goals": [],
+  "settings": {}
+}

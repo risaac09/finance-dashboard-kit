@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# sd-balance — update an account balance and re-snapshot net worth.
+# Usage:
+#   sd-balance acct-id 1234.56          set balance (signed: liabilities negative)
+#   sd-balance --list                   list accounts and current balances
+#
+# After updating, run scripts/sd-fin-report to refresh the dashboard.
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if [ "${1:-}" = "--list" ] || [ $# -eq 0 ]; then
+  jq -r '.[] | "\(.id)\t\(.balance)\t\(.name) (\(.institution // "—"))"' data/accounts.json | column -t -s $'\t'
+  exit 0
+fi
+
+ID="$1"
+BAL="${2:?balance required (signed, liabilities negative)}"
+TODAY=$(date -u +%Y-%m-%d)
+
+if ! jq -e --arg id "$ID" 'any(.[]; .id == $id)' data/accounts.json >/dev/null; then
+  echo "Unknown account $ID. Run sd-balance --list to see ids." >&2
+  exit 1
+fi
+
+jq --arg id "$ID" --argjson bal "$BAL" --arg today "$TODAY" \
+  '(.[] | select(.id == $id)) |= (.balance = $bal | .asOf = $today)' \
+  data/accounts.json > data/accounts.json.tmp && mv data/accounts.json.tmp data/accounts.json
+
+echo "✓ $ID balance set to $BAL (asOf $TODAY)."
+echo "Run scripts/sd-fin-report to refresh the dashboard."

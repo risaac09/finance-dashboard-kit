@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""sd-fin-shared — flag transactions as household (shared 50/50) or personal.
+
+You own the shared flag. The report counts a shared transaction at 50 percent
+against your personal spendable guardrail (your partner covers the other half).
+Set it here by transaction id or by a description search; --unset clears it.
+
+A default `sd-fin-categorize` run never touches these flags, so your choices
+persist. Only `sd-fin-categorize --all` resets everything back to the rules in
+registry/finance-rules.json.
+
+Usage:
+  scripts/sd-fin-shared t-abc123 t-def456       # flag these as shared
+  scripts/sd-fin-shared --search "whole foods"  # flag every match
+  scripts/sd-fin-shared --unset t-abc123         # clear the flag
+  scripts/sd-fin-shared --list                   # show what is shared now
+  scripts/sd-fin-shared --search cvs --dry-run   # preview, write nothing
+"""
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import finlib as F
+
+
+def money(x):
+    return f"-${abs(x):,.2f}" if x < 0 else f"${x:,.2f}"
+
+
+def show(t):
+    tag = "  [shared]" if t.get("shared") else ""
+    return f"  {t['date']}  {money(t['amount']):>12}  {t.get('description', '')}{tag}"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("ids", nargs="*", help="transaction ids (t-...) to flag")
+    ap.add_argument("--search", help="flag every transaction whose description contains this text "
+                                     "(case-insensitive)")
+    ap.add_argument("--unset", action="store_true", help="clear the flag instead of setting it")
+    ap.add_argument("--list", action="store_true", help="list transactions currently flagged shared, then exit")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    txns = F.load("transactions.json")
+    by_id = {t["id"]: t for t in txns}
+
+    if args.list:
+        shared = sorted((t for t in txns if t.get("shared")), key=lambda x: x["date"])
+        spend = sum(-t["amount"] for t in shared if t["amount"] < 0)
+        print(f"{len(shared)} transactions flagged shared ({money(spend)} of spend):")
+        for t in shared:
+            print(show(t))
+        return
+
+    # Resolve targets from ids and/or a description search.
+    targets, unknown = [], []
+    for i in args.ids:
+        t = by_id.get(i) or by_id.get(i if i.startswith("t-") else "t-" + i)
+        (targets if t else unknown).append(t if t else i)
+    if args.search:
+        needle = F.norm(args.search)
+        targets += [t for t in txns if needle in F.norm(t.get("description", ""))]
+    if unknown:
+        print("Unknown ids: " + ", ".join(unknown), file=sys.stderr)
+    if not targets:
+        sys.exit("Nothing matched. Pass transaction ids or --search TEXT (or --list to review).")
+
+    # De-dup (ids and search can overlap), preserve first-seen order.
+    seen, uniq = set(), []
+    for t in targets:
+        if t["id"] not in seen:
+            seen.add(t["id"])
+            uniq.append(t)
+    targets = uniq
+
+    changed = skipped_transfer = 0
+    for t in targets:
+        if not args.unset and t.get("transfer"):
+            skipped_transfer += 1
+            continue
+        want = not args.unset
+        if want == bool(t.get("shared")):
+            continue
+        if want:
+            t["shared"] = True
+        else:
+            t.pop("shared", None)
+        changed += 1
+
+    verb = "unshared" if args.unset else "shared"
+    tail = f", {skipped_transfer} transfers skipped" if skipped_transfer else ""
+    print(f"{len(targets)} matched, {changed} newly {verb}{tail}.")
+    for t in sorted(targets, key=lambda x: x["date"]):
+        print(show(t))
+
+    if args.dry_run:
+        print("Dry run, nothing written.")
+        return
+    if changed:
+        F.save("transactions.json", txns)
+        print("Wrote data/transactions.json. Re-run sd-fin-report to see the effect.")
+
+
+if __name__ == "__main__":
+    main()

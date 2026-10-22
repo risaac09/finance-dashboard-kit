@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""sd-fin-categorize — re-apply category rules to transactions.
+
+Usage:
+  scripts/sd-fin-categorize [--all] [--dry-run]
+
+By default only transactions with category "other" or null are re-evaluated, so
+manual category edits are preserved. --all re-categorizes everything from the
+rules in registry/finance-rules.json. Useful after editing the rules.
+
+The household-spend flag is yours to own: a default run never changes it, so
+hand-flagging shared expenses persists. `--all` recomputes it from sharedRules
+plus the account sharedSpend default (a reset back to the rules). It is stored
+sparse: present and true only when shared, absent when personal, and never set on
+transfers.
+
+Plaid-sourced checks are a second case that survives the description-only
+reset: F.plaid_check_transfer replays plaidCheckRule off the stored row
+(description, transactionCode, subcategory) the same way sd-fin-plaid-pull
+applies it at import, so a bare "Check" that Plaid already marked transfer
+stays a transfer through --all instead of falling back to miscellaneous spend.
+"""
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import finlib as F
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    r = F.rules()
+    txns = F.load("transactions.json")
+    acct_shared = {a["id"]: a.get("sharedSpend", False) for a in F.load("accounts.json")}
+    changed = shared_changed = 0
+    for t in txns:
+        # Both category and the shared flag are gated so manual edits survive. The
+        # shared flag is yours: only --all recomputes it from the rules, so a
+        # default run leaves your independent flagging untouched.
+        #
+        # An existing transfer flag is left alone on a default run. The importer
+        # sets it from the institution's own Classification column (some banks label
+        # a card payment "Credit Card Payment"), which is better evidence than a
+        # substring guess, and it leaves such a row's category as "other". Without
+        # this guard the next default run re-derived both from the description,
+        # found no matching transferRule for "American Express" or "Capital One",
+        # and silently turned tens of thousands of dollars of card payments back
+        # into spend. --all still resets everything from the rules.
+        inferred_category, inferred_transfer = F.categorize(
+            t.get("description", ""), t["amount"], r
+        )
+        # Plaid checks carry no Classification column and so never match
+        # transferRules by description alone (a bare "check" entry there
+        # would reclassify paycheck income; see plaidCheckRule's docstring in
+        # finlib.py). Without this, --all's reset from the description rules
+        # would push an already-correct check back to miscellaneous spend.
+        # Gated on plaidId, since only Plaid-sourced rows carry the metadata
+        # this replays (transactionCode, subcategory as a primary stand-in).
+        if not inferred_transfer and t.get("plaidId") and F.plaid_check_transfer(
+            t.get("description", ""), r,
+            transaction_code=t.get("transactionCode"),
+            category_primary=t.get("subcategory"),
+        ):
+            inferred_category, inferred_transfer = "transfer", True
+        # --all is a full reset from the rules and is tested first, so it is
+        # reached in one pass. It used to sit last, behind the transfer-repair
+        # branch below: a row carrying transfer=true with a null category took
+        # that branch instead, got category="transfer", and never reached the
+        # re-derive. The reset then needed a SECOND --all run to land, and the
+        # two runs disagreed about real money. Verified on a rent row
+        # after its transferRule was removed: run one left it a transfer,
+        # excluded from spend; run two of the identical command turned it into
+        # miscellaneous spend. Same command, same data, different answer.
+        if args.all:
+            if (
+                t.get("category") != inferred_category
+                or t.get("transfer") != inferred_transfer
+            ):
+                t["category"], t["transfer"] = inferred_category, inferred_transfer
+                changed += 1
+        elif t.get("transfer") and t.get("category") != "transfer":
+            t["category"] = "transfer"
+            changed += 1
+        elif not t.get("transfer") and inferred_transfer:
+            t["category"], t["transfer"] = "transfer", True
+            changed += 1
+        elif t.get("category") in (None, "other", "miscellaneous") and not t.get(
+            "transfer"
+        ):
+            if (
+                t.get("category") != inferred_category
+                or t.get("transfer") != inferred_transfer
+            ):
+                t["category"], t["transfer"] = inferred_category, inferred_transfer
+                changed += 1
+
+        if args.all:
+            was = t.get("shared", False)
+            now = False if t.get("transfer") else F.shared_flag(
+                t.get("description", ""), acct_shared.get(t["accountId"], False), r)
+            if now:
+                t["shared"] = True
+            else:
+                t.pop("shared", None)
+            if bool(was) != now:
+                shared_changed += 1
+
+    print(f"{changed} of {len(txns)} transactions recategorized; "
+          f"{shared_changed} household-flag changes.")
+    if args.dry_run:
+        print("Dry run, nothing written.")
+        return
+    if changed or shared_changed:
+        F.save("transactions.json", txns)
+        print("Wrote data/transactions.json.")
+
+
+if __name__ == "__main__":
+    main()

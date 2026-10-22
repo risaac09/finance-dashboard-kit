@@ -1,0 +1,46 @@
+{
+  "_comment": "Starter rules for the personal finance importer and categorizer. This is a generic template, not a real person's tuned rules. Copy it to your own registry/finance-rules.json and grow it as you go. categoryRules match against the raw description (case-insensitive substring). First match wins, so order from specific to general. transferRules mark inter-account moves and card payments so they never count as spend. sharedRules mark household spending split with a partner (the report counts a shared transaction at 50% against your personal guardrail); first match wins. A transaction with no sharedRule match falls back to the account's sharedSpend default. columnMaps tell the importer how each institution's CSV is shaped; the importer also auto-detects common layouts. accountKeywords starts empty on purpose; fill it in with your own account ids and the digits/names that appear on your own statements once you've imported your first export or run sd-fin-plaid-pull.",
+  "sharedRules": [],
+  "categoryRules": [
+    { "match": ["whole foods", "wholefds", "trader joe", "safeway", "qfc", "fred meyer", "grocery", "costco", "instacart", "aldi", "stop & shop", "hannaford", "acme markets"], "category": "groceries" },
+    { "match": ["restaurant", "coffee", "starbucks", "cafe", "doordash", "ubereats", "uber eats", "grubhub", "pizza", "bakery", "dunkin"], "category": "dining" },
+    { "match": ["uber", "lyft", "shell", "chevron", "exxon", "arco", "gas ", "circle k", "parking", "sunoco", "7-eleven"], "category": "transportation" },
+    { "match": ["netflix", "spotify", "hulu", "disney", "youtube", "prime video", "icloud", "google one", "google storage", "dropbox", "patreon", "substack", "openai", "anthropic", "claude", "adobe", "github"], "category": "subscriptions" },
+    { "match": ["amazon", "amzn", "target", "best buy", "nordstrom", "etsy", "ebay"], "category": "shopping" },
+    { "match": ["pharmacy", "cvs", "walgreens", "clinic", "dental", "doctor", "gym", "fitness"], "category": "health" },
+    { "match": ["progressive", "geico", "state farm", "allstate", "homesite"], "category": "insurance" },
+    { "match": ["airline", "hotel", "airbnb", "expedia", "hertz", "avis"], "category": "travel" },
+    { "match": ["electric", "internet", "water", "comcast", "xfinity", "verizon", "t-mobile", "at&t"], "category": "utilities" },
+    { "match": ["atm withdrawal"], "category": "cash" },
+    { "match": ["venmo", "zelle"], "category": "peer-to-peer" },
+    { "match": ["interest charge", "late fee", "annual fee", "past due fee"], "category": "fees" },
+    { "match": ["salon", "barber", "hair"], "category": "personal-care" },
+    { "match": ["petco", "petsmart", "vet "], "category": "pet" },
+    { "match": ["paypal *", "pp*"], "category": "shopping", "note": "Last resort by position: PayPal buys with a personal-seller handle usually read best as shopping. Add named peer-to-peer handles above this if Venmo/Zelle-style payments come through PayPal too." }
+  ],
+  "transferRules": [
+    { "match": ["payment thank you", "payment - thank you", "mobile payment", "automatic payment", "autopay", "online payment", "card payment", "pymt", "transfer to", "transfer from", "internal transfer", "withdrawal transfer", "deposit transfer"] },
+    { "match": ["american express", "apple credit card", "apple card", "capital one", "chase credit crd", "zelle transfer", "paypal transfer", "paypal instant transfer", "check #"], "note": "Card payments, person-to-person moves, and checks, as most banks name them on a checking export. If your bank's export carries its own Classification column, add it to classificationMap below instead of relying on description matching." }
+  ],
+  "incomeRules": [
+    { "match": ["payroll", "direct deposit", "deposit ach", "ach credit", "interest paid", "dividend"], "category": "income" }
+  ],
+  "_classificationMapComment": "When an export carries the institution's own Classification column, the importer trusts it over the description-based guess: transfer values are marked transfer (excluded from spend), income values get the income category. Anything not listed falls back to the description rules.",
+  "classificationMap": {
+    "transfer": ["Transfer", "Credit Card Payment", "Check"],
+    "income": ["Paycheck", "Income", "Interest Income", "Bonus"]
+  },
+  "_plaidCheckRuleComment": "The Plaid feed carries no Classification column, so classificationMap never fires on it. A check arrives from Plaid with the bare description 'Check' and would otherwise land as miscellaneous spend. finlib.plaid_check_transfer reads this rule to mark it a transfer instead. Structural, not personal, safe to keep as-is.",
+  "plaidCheckRule": {
+    "transactionCodes": ["cheque"],
+    "descriptions": ["check", "cheque", "check paid", "share draft"],
+    "categoryPrimaries": ["TRANSFER_IN", "TRANSFER_OUT"]
+  },
+  "columnMaps": {
+    "examplebank": { "date": ["Post Date", "Date", "Posting Date"], "debit": ["Debit"], "credit": ["Credit"], "description": ["Description", "Memo"], "classification": ["Classification"] },
+    "capitalone": { "date": ["Transaction Date", "Posted Date"], "debit": ["Debit"], "credit": ["Credit"], "description": ["Description"] },
+    "chase": { "date": ["Transaction Date", "Posting Date"], "amount": ["Amount"], "description": ["Description"] },
+    "amex": { "date": ["Date"], "amount": ["Amount"], "description": ["Description"] }
+  },
+  "accountKeywords": {}
+}

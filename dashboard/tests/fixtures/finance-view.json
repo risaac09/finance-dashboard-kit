@@ -1,0 +1,200 @@
+{
+  "schemaVersion": "finance-view-v1",
+  "generatedAt": "2035-04-15T14:30:00Z",
+  "reportingMonth": "2035-04",
+  "currency": "USD",
+  "source": {
+    "reporter": "scripts/sd-fin-report",
+    "calculationAuthority": "stack-data"
+  },
+  "freshness": {
+    "thresholdDays": 7,
+    "transactions": {
+      "status": "current",
+      "latestDate": "2035-04-15",
+      "ageDays": 0,
+      "transactionCount": 4,
+      "reportingMonthCount": 4
+    },
+    "accounts": {
+      "status": "current",
+      "oldestAsOf": "2035-04-15",
+      "newestAsOf": "2035-04-15",
+      "staleCount": 0,
+      "missingCount": 0,
+      "items": [
+        {"accountId": "acct-cedar-checking", "accountName": "Cedar Checking", "asOf": "2035-04-15", "ageDays": 0, "status": "current"},
+        {"accountId": "acct-juniper-card", "accountName": "Juniper Card", "asOf": "2035-04-15", "ageDays": 0, "status": "current"},
+        {"accountId": "acct-pine-investment", "accountName": "Pine Investment", "asOf": "2035-04-15", "ageDays": 0, "status": "current"},
+        {"accountId": "acct-example-custodial", "accountName": "Example Custodial", "asOf": "2035-04-15", "ageDays": 0, "status": "current"}
+      ]
+    }
+  },
+  "coverageGaps": [],
+  "accounts": [
+    {
+      "accountId": "acct-cedar-checking",
+      "name": "Cedar Checking",
+      "institution": "Cedar Credit Union",
+      "kind": "asset",
+      "type": "checking",
+      "role": "personal",
+      "balance": 6200,
+      "asOf": "2035-04-15",
+      "freshnessStatus": "current",
+      "includeInNetWorth": true,
+      "includeInSpending": true,
+      "classification": "spending"
+    },
+    {
+      "accountId": "acct-juniper-card",
+      "name": "Juniper Card",
+      "institution": "Juniper Financial",
+      "kind": "liability",
+      "type": "credit-card",
+      "role": "personal",
+      "balance": -950,
+      "statementBalance": -950,
+      "statementAmountDue": 0,
+      "statementClosingDate": "2035-03-31",
+      "statementDueDate": "2035-04-25",
+      "statementPaymentStatus": "paid",
+      "statementStatusAsOf": "2035-04-15",
+      "lastPaymentAmount": 950,
+      "lastPaymentDate": "2035-04-10",
+      "asOf": "2035-04-15",
+      "freshnessStatus": "current",
+      "includeInNetWorth": true,
+      "includeInSpending": true,
+      "classification": "spending"
+    },
+    {
+      "accountId": "acct-pine-investment",
+      "name": "Pine Investment",
+      "institution": "Pine Cooperative",
+      "kind": "asset",
+      "type": "investment",
+      "role": "personal",
+      "balance": 18400,
+      "asOf": "2035-04-15",
+      "freshnessStatus": "current",
+      "includeInNetWorth": true,
+      "includeInSpending": false,
+      "classification": "net-worth-only"
+    },
+    {
+      "accountId": "acct-example-custodial",
+      "name": "Example Custodial",
+      "institution": "Example Trust",
+      "kind": "asset",
+      "type": "investment",
+      "role": "sidelined",
+      "balance": 8000,
+      "asOf": "2035-04-15",
+      "freshnessStatus": "current",
+      "includeInNetWorth": false,
+      "includeInSpending": false,
+      "classification": "excluded"
+    }
+  ],
+  "monthlyPlan": {
+    "status": "over-budget",
+    "statedIncome": 5600,
+    "incomeKnown": true,
+    "paycheckTakeHome": 2800,
+    "fixedCosts": 1500,
+    "savingsTarget": 1000,
+    "availableAfterFixedCosts": 3800,
+    "spendingCeiling": 2800,
+    "safeToSpend": -175,
+    "observedIncome": 5600,
+    "grossSpend": 3175,
+    "rawSpend": 3175,
+    "personalSpend": 2975,
+    "personalAdjustment": 200,
+    "observedNet": 2625,
+    "plannedSurplus": 825,
+    "daysElapsed": 15,
+    "daysRemaining": 15,
+    "daysInMonth": 30,
+    "fixedCostItems": [
+      {"id": "cost-rent", "name": "Rent", "amount": 1500, "upcomingChange": null}
+    ],
+    "payCadence": "semimonthly",
+    "nextPayday": "2035-04-16",
+    "perCheckToChecking": 2300,
+    "perCheckToSavings": 500,
+    "monthlyToChecking": 4600,
+    "monthlyToSavings": 1000
+  },
+  "cashPosition": {
+    "asOf": "2035-04-15",
+    "liquidCash": 6200,
+    "nextPayday": "2035-04-16",
+    "daysToNextPayday": 1,
+    "horizonDays": 35,
+    "obligations": [
+      {"id": "cost-harbor-rent-2035-04-10", "name": "Harbor Rent", "kind": "fixed-cost", "amount": 1500, "dueDate": "2035-04-10", "status": "cleared", "clearedOn": "2035-04-12", "beforeNextPayday": true},
+      {"id": "cost-harbor-rent-2035-05-10", "name": "Harbor Rent", "kind": "fixed-cost", "amount": 1500, "dueDate": "2035-05-10", "status": "scheduled", "clearedOn": null, "beforeNextPayday": false}
+    ],
+    "committedBeforeNextPayday": 0,
+    "committedInHorizon": 1500,
+    "freeBeforeNextPayday": 6200,
+    "freeAfterUpcoming": 4700,
+    "unknownObligationCount": 0
+  },
+  "pacing": {
+    "status": "over",
+    "daysLeftIncludingToday": 16,
+    "dailyBudget": -10.94,
+    "flatDailyPace": 93.33,
+    "weekStart": "2035-04-09",
+    "weekEnd": "2035-04-15",
+    "weekDaysInMonth": 7,
+    "daysLeftInWeek": 1,
+    "weeklyBudgetRemaining": -10.94,
+    "weeklyRate": -76.56,
+    "spentThisWeek": 420.5,
+    "spentToday": 62.25
+  },
+  "netWorth": {
+    "personalAssets": 24600,
+    "personalLiabilities": -950,
+    "personalNetWorth": 23650,
+    "shared": 0,
+    "sidelined": 8000,
+    "business": 0,
+    "liquidPersonalCash": 6200,
+    "investmentAssets": 18400,
+    "creditLiabilities": -950,
+    "totalPicture": 31650
+  },
+  "runway": {
+    "incomeCliffDate": "2035-06-01",
+    "liquidCash": 6200,
+    "postCliffMonthlyBurn": 3900,
+    "months": 1.6
+  },
+  "categories": [
+    {"category": "dining", "rawSpend": 780, "personalSpend": 680, "ceiling": 500, "remaining": -180, "percentUsed": 136, "expectedSpendToDate": 250, "overage": 180, "status": "over-ceiling"},
+    {"category": "groceries", "rawSpend": 700, "personalSpend": 350, "ceiling": 600, "remaining": 250, "percentUsed": 58.3, "expectedSpendToDate": 300, "overage": 0, "status": "over-pace"},
+    {"category": "transportation", "rawSpend": 240, "personalSpend": 240, "ceiling": 400, "remaining": 160, "percentUsed": 60, "expectedSpendToDate": 200, "overage": 0, "status": "over-pace"},
+    {"category": "shopping", "rawSpend": 0, "personalSpend": 0, "ceiling": 300, "remaining": 300, "percentUsed": 0, "expectedSpendToDate": 150, "overage": 0, "status": "within"}
+  ],
+  "goals": [
+    {"id": "goal-reserve", "name": "Build the reserve", "type": "savings", "status": "behind", "currentAmount": 6200, "targetAmount": 12000, "remainingAmount": 5800, "monthlyTarget": 1000, "projectedAmount": 10825, "note": ["Current month is below the savings target."]}
+  ],
+  "alerts": [
+    {"code": "monthly-plan.over-budget", "severity": "warning", "message": "Your-share spending is $175.00 over the spendable amount this month."}
+  ],
+  "accountActions": [
+    {"accountId": "acct-juniper-card", "accountName": "Juniper Card", "action": "review-payment", "status": "upcoming", "message": "Juniper Card balance is due in 10 days (autopay on).", "balance": -950, "minimumPayment": 35, "autopay": true, "dueDate": "2035-04-25", "daysUntilDue": 10}
+  ],
+  "staleFacts": [],
+  "transactions": [
+    {"id": "txn-4", "date": "2035-04-15", "accountId": "acct-juniper-card", "accountName": "Juniper Card", "description": "CEDAR TABLE", "merchant": "Cedar Table", "searchText": "cedar table dining juniper card", "amount": -120, "personalAmount": -120, "spendingImpact": 120, "category": "dining", "subcategory": null, "kind": "spend", "transfer": false, "shared": false, "personalShare": 1, "source": "invented.csv"},
+    {"id": "txn-3", "date": "2035-04-12", "accountId": "acct-juniper-card", "accountName": "Juniper Card", "description": "BLUE FINCH MARKET", "merchant": "Blue Finch Market", "searchText": "blue finch market groceries juniper card", "amount": -80, "personalAmount": -40, "spendingImpact": 40, "category": "groceries", "subcategory": null, "kind": "spend", "transfer": false, "shared": true, "personalShare": 0.5, "source": "invented.csv"},
+    {"id": "txn-2", "date": "2035-04-08", "accountId": "acct-cedar-checking", "accountName": "Cedar Checking", "description": "PINECONE STUDIO PAYROLL", "merchant": "Pinecone Studio", "searchText": "pinecone studio payroll income cedar checking", "amount": 2800, "personalAmount": 2800, "spendingImpact": 0, "category": "income", "subcategory": null, "kind": "income", "transfer": false, "shared": false, "personalShare": 1, "source": "invented.csv"},
+    {"id": "txn-1", "date": "2035-04-03", "accountId": "acct-juniper-card", "accountName": "Juniper Card", "description": "RIVER TRANSIT", "merchant": "River Transit", "searchText": "river transit transportation juniper card", "amount": -42, "personalAmount": -42, "spendingImpact": 42, "category": "transportation", "subcategory": null, "kind": "spend", "transfer": false, "shared": false, "personalShare": 1, "source": "invented.csv"}
+  ]
+}

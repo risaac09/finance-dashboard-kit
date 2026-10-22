@@ -1,0 +1,2331 @@
+#!/usr/bin/env python3
+"""sd-fin-report - the canonical personal finance reporter.
+
+Reads accounts.json, transactions.json, and budget.json once,
+calculates one finance state, then renders either the established Markdown
+dashboard or the versioned finance-view-v1 JSON read contract.
+
+Usage:
+  scripts/sd-fin-report [--month YYYY-MM] [--no-write]
+  scripts/sd-fin-report [--month YYYY-MM] --json
+  scripts/sd-fin-report [--month YYYY-MM] --json-output PATH
+
+The JSON modes never write Markdown reports or net-worth snapshots. ``--json``
+writes the contract to stdout. ``--json-output`` writes only the caller-selected
+path. The default Markdown behavior and write path remain unchanged.
+"""
+
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import finlib as F
+
+REPORTS = os.path.join(F.ROOT, "reports")
+SCHEMA_VERSION = "finance-view-v1"
+FRESHNESS_DAYS = 7
+STATEMENT_FRESHNESS_DAYS = 35
+# How far ahead the cash position looks for obligations. Five weeks, so a
+# monthly cost is always caught exactly once no matter where in the month
+# the report runs, including the gap between a payday and a month-end rent.
+CASH_HORIZON_DAYS = 35
+CASH_CLEARING_DAYS_DEFAULT = 4
+# A settling payment rarely posts on the due date itself, and the amount is
+# exact for a fixed cost, so the match is wide on date and tight on amount.
+CASH_MATCH_DATE_SLACK_DAYS = 5
+CASH_MATCH_AMOUNT_TOLERANCE = 1.0
+PAY_CADENCE_DAYS = {"weekly": 7, "biweekly": 14}
+
+
+def money(x):
+    return f"-${abs(x):,.2f}" if x < 0 else f"${x:,.2f}"
+
+
+def cents(x):
+    return None if x is None else round(float(x), 2)
+
+
+def effective_amount(fc, month_start):
+    """The fixed cost in force for the reporting month."""
+    amt = fc.get("amount") or 0
+    best = None
+    for ch in fc.get("schedule", []):
+        eff = ch.get("effective")
+        if eff and eff <= month_start.isoformat() and (best is None or eff > best):
+            best, amt = eff, ch.get("amount") or 0
+    return amt
+
+
+def upcoming_change(fc, month_start):
+    """The next scheduled change after the reporting month, if any."""
+    nxt = None
+    for ch in fc.get("schedule", []):
+        eff = ch.get("effective")
+        if eff and eff > month_start.isoformat() and (
+            nxt is None or eff < nxt["effective"]
+        ):
+            nxt = ch
+    return nxt
+
+
+def effective_income(budget, month_start):
+    """Income in force for the reporting month, honoring incomeSchedule."""
+    paycheck = budget.get("paycheckTakeHome")
+    monthly = budget.get("monthlyTakeHomeIncome")
+    best = None
+    for ch in budget.get("incomeSchedule", []):
+        eff = ch.get("effective")
+        if eff and eff <= month_start.isoformat() and (best is None or eff > best):
+            best = eff
+            paycheck = ch.get("paycheckTakeHome")
+            monthly = ch.get("monthlyTakeHomeIncome")
+    return paycheck, monthly
+
+
+def income_cliff(budget):
+    """Return the unresolved null-income schedule entry, if one exists."""
+    sched = sorted(
+        budget.get("incomeSchedule", []), key=lambda c: c.get("effective", "")
+    )
+    for i, ch in enumerate(sched):
+        if not ch.get("paycheckTakeHome"):
+            if not any(c.get("paycheckTakeHome") for c in sched[i + 1 :]):
+                return ch
+    return None
+
+
+def wt(transaction):
+    """Recorded personal share of a transaction."""
+    return 0.5 if transaction.get("shared") else 1.0
+
+
+def is_refund(transaction, card_ids):
+    """True when a positive row reverses recorded spending instead of income."""
+    if transaction["amount"] <= 0:
+        return False
+    category = transaction.get("category") or ""
+    return category == "reimbursement" or (
+        transaction["accountId"] in card_ids and category != "income"
+    )
+
+
+def weighted_spend(month_txns, card_ids):
+    """Personal-share spending, net of refunds at the recorded share."""
+    spend = sum(
+        -t["amount"] * wt(t) for t in month_txns if t["amount"] < 0
+    )
+    refunds = sum(
+        t["amount"] * wt(t) for t in month_txns if is_refund(t, card_ids)
+    )
+    return spend - refunds
+
+
+def net_worth(accounts):
+    pa = sum(
+        a["balance"]
+        for a in accounts
+        if a["kind"] == "asset"
+        and a["role"] == "personal"
+        and a.get("includeInNetWorth", True)
+    )
+    pl = sum(
+        a["balance"]
+        for a in accounts
+        if a["kind"] == "liability"
+        and a["role"] == "personal"
+        and a.get("includeInNetWorth", True)
+    )
+    shared = sum(a["balance"] for a in accounts if a["role"] == "shared")
+    sidelined = sum(a["balance"] for a in accounts if a["role"] == "sidelined")
+    business = sum(a["balance"] for a in accounts if a["role"] == "business")
+    return pa, pl, pa + pl, shared, sidelined, business
+
+
+def month_window(month):
+    try:
+        start = dt.date.fromisoformat(month + "-01")
+    except ValueError as exc:
+        raise ValueError("reporting month must be YYYY-MM") from exc
+    end = dt.date(start.year + (start.month == 12), (start.month % 12) + 1, 1)
+    return start, end
+
+
+def parse_date(value):
+    try:
+        return dt.date.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def last_day_of_month(year, month):
+    return dt.date(year + (month == 12), (month % 12) + 1, 1) - dt.timedelta(days=1)
+
+
+def day_in_month(year, month, day):
+    """Resolve a day-of-month rule to a real date in the given month.
+
+    -1 means the last day. A day past the end of a short month clamps to that
+    month's last day rather than raising, so a cost due on the 31st still
+    resolves in February.
+    """
+    end = last_day_of_month(year, month)
+    if day == -1:
+        return end
+    return dt.date(year, month, min(day, end.day))
+
+
+def next_payday(budget, today):
+    """The next payday on or after today, rolled forward from the stored one.
+
+    budget.nextPayday is a hand-maintained date that goes stale the moment a
+    payday passes without anyone editing the file. Rolling it forward by the
+    cadence means a stale value self-corrects instead of reporting a payday
+    in the past. Returns None when the cadence has no fixed day count
+    (semimonthly, monthly) or either field is missing, since guessing a date
+    is worse than saying nothing.
+    """
+    stored = parse_date(budget.get("nextPayday"))
+    if stored is None:
+        return None
+    if stored >= today:
+        return stored
+    step = PAY_CADENCE_DAYS.get(budget.get("payCadence"))
+    if not step:
+        return None
+    elapsed = (today - stored).days
+    return stored + dt.timedelta(days=step * -(-elapsed // step))
+
+
+def fixed_cost_due_dates(fixed_cost, today, horizon_end):
+    """Due dates for one fixed cost across the window worth reasoning about.
+
+    Looks back only as far as a payment could still be in flight: a cost due
+    three days ago whose check has not landed is money still owed. Past that
+    window it stops looking, because it cannot tell a genuinely unpaid cost
+    from one whose settling transaction the matcher simply missed, and
+    subtracting a phantom obligation every month would understate free cash
+    forever. Costs with no dueDayOfMonth are untracked and yield nothing
+    rather than being assigned a guessed date.
+    """
+    day = fixed_cost.get("dueDayOfMonth")
+    if day is None or fixed_cost.get("cadence") != "monthly":
+        return []
+    clearing = fixed_cost.get("clearingDays")
+    if clearing is None:
+        clearing = CASH_CLEARING_DAYS_DEFAULT
+    earliest = today - dt.timedelta(days=clearing + CASH_MATCH_DATE_SLACK_DAYS)
+    cursor = dt.date(earliest.year, earliest.month, 1)
+    dates = []
+    while cursor <= horizon_end:
+        due = day_in_month(cursor.year, cursor.month, day)
+        if earliest <= due <= horizon_end:
+            dates.append(due)
+        cursor = dt.date(
+            cursor.year + (cursor.month == 12), (cursor.month % 12) + 1, 1
+        )
+    return dates
+
+
+def fixed_cost_cleared_on(fixed_cost, amount, due, txns):
+    """Date a settling payment for this due date landed, or None.
+
+    Matches on the account the cost is paid from, an amount within a dollar
+    of the cost, and a date near the due date. A fixed cost settles for an
+    exact amount but rarely on the exact day, so the amount is the tight
+    signal and the date is the loose one.
+
+    Money out only. A shared account is often funded by moving roughly a rent's
+    worth into it days before the check clears, so matching on absolute value
+    would read that incoming transfer as the rent already being paid and hand
+    back a full rent of free cash that is still owed. Transfers themselves
+    stay eligible: the real rent check imports as one.
+    """
+    account_id = fixed_cost.get("accountId")
+    if not account_id or amount is None:
+        return None
+    clearing = fixed_cost.get("clearingDays")
+    if clearing is None:
+        clearing = CASH_CLEARING_DAYS_DEFAULT
+    lo = due - dt.timedelta(days=CASH_MATCH_DATE_SLACK_DAYS)
+    hi = due + dt.timedelta(days=clearing + CASH_MATCH_DATE_SLACK_DAYS)
+    for transaction in txns:
+        if transaction.get("accountId") != account_id:
+            continue
+        value = transaction.get("amount", 0)
+        if value >= 0:
+            continue
+        when = parse_date(transaction.get("date"))
+        if when is None or not (lo <= when <= hi):
+            continue
+        if abs(abs(value) - abs(amount)) <= CASH_MATCH_AMOUNT_TOLERANCE:
+            return when
+    return None
+
+
+def add_gap(gaps, code, name, message, scope, account_id=None):
+    gap = {"code": code, "name": name, "message": message, "scope": scope}
+    if account_id:
+        gap["accountId"] = account_id
+    gaps.append(gap)
+
+
+def add_action(actions, account, action, status, message, due_date=None, days=None, today=None):
+    item = {
+        "accountId": account["id"],
+        "accountName": account["name"],
+        "action": action,
+        "status": status,
+        "message": message,
+        "balance": cents(account["balance"]),
+        "statementBalance": cents(account.get("statementBalance")),
+        "statementAmountDue": cents(statement_amount_due(account, today)),
+        "statementPaymentStatus": statement_payment_status(account, today),
+        "minimumPayment": cents(account.get("minPayment")),
+        "autopay": account.get("autopay"),
+        "dueDate": due_date,
+        "daysUntilDue": days,
+    }
+    actions.append(item)
+
+
+def statement_payment_status(account, today=None):
+    if account.get("type") != "credit-card":
+        return None
+    if account.get("statementPaymentStatus") is None and account.get("statementBalance") is None:
+        # Never touched by Plaid Liabilities and never manually confirmed:
+        # there is no statement-cycle data to reason about. Return None so
+        # callers fall back to legacy dueDate/balance tracking instead of
+        # silently treating an untracked card as if its status were merely
+        # "unknown" (which would suppress alerts a manually-tracked card
+        # still needs).
+        return None
+    status = account.get("statementPaymentStatus") or "unknown"
+    if status != "unknown" and today is not None:
+        status_as_of = parse_date(account.get("statementStatusAsOf"))
+        if status_as_of is None or (today - status_as_of).days > STATEMENT_FRESHNESS_DAYS:
+            return "unknown"
+    return status
+
+
+def statement_amount_due(account, today=None):
+    """Signed statement amount still requiring payment; unknown stays unknown."""
+    statement = account.get("statementBalance")
+    status = statement_payment_status(account, today)
+    if status is None:
+        # Untracked credit card (or not a credit card at all): fall back to
+        # the raw balance, the only signal available before statement
+        # tracking existed.
+        return account.get("balance") if account.get("type") == "credit-card" else None
+    if status == "paid":
+        return 0.0
+    if status == "unknown" or statement is None:
+        return None
+    value = float(statement)
+    if value > 0:
+        # Schema-invalid (liability balances must be <= 0). Surfaced as its
+        # own gap in calculate_state rather than silently clamped to 0,
+        # which would hide bad data as if it meant "nothing due".
+        return None
+    return value
+
+
+def allocate_shared_savings(goals, acct_by_id):
+    """Split a pooled account's balance across every savings goal that lists
+    it, when more than one does. Without this, two goals sharing an account
+    (a house-savings cushion and an emergency fund both parked in the same
+    360 savings, say) each independently sum that account's full balance and
+    report the same number, which reads as double-counted even though it
+    isn't a bug in either goal's own math.
+
+    A goal with a hard targetAmount claims its slice of a shared account
+    first, lowest `priority` first, capped at its own target. A goal with no
+    target (an uncapped, trackSurplus goal) gets whatever's left in that
+    account after every targeted goal sharing it has claimed its share; if
+    more than one untargeted goal shares an account, each sees the same
+    leftover rather than splitting it, since nothing in this budget model
+    orders untargeted goals against each other.
+
+    Returns {goal_id: current_amount} only for goals whose accountIds
+    overlap another savings goal's. A goal with no shared account is absent;
+    callers fall back to their own plain per-account-list sum for it.
+    """
+    savings_goals = [g for g in goals if g["type"] == "savings" and g.get("accountIds")]
+    accounts_seen = {}
+    for g in savings_goals:
+        for a in g["accountIds"]:
+            accounts_seen.setdefault(a, []).append(g)
+    shared_accounts = {a: gs for a, gs in accounts_seen.items() if len(gs) > 1}
+    if not shared_accounts:
+        return {}
+
+    claimed_per_account = {}
+    leftover_per_account = {}
+    for account_id, sharing_goals in shared_accounts.items():
+        balance = acct_by_id.get(account_id, {}).get("balance", 0)
+        targeted = sorted(
+            (g for g in sharing_goals if g.get("targetAmount") is not None),
+            key=lambda g: g.get("priority", 999),
+        )
+        claimed = 0.0
+        for g in targeted:
+            claimed_per_account.setdefault((g["id"], account_id), min(max(balance - claimed, 0), g["targetAmount"]))
+            claimed += claimed_per_account[(g["id"], account_id)]
+        leftover_per_account[account_id] = max(balance - claimed, 0)
+
+    current_by_goal = {}
+    for g in savings_goals:
+        if not any(a in shared_accounts for a in g["accountIds"]):
+            continue
+        total = 0.0
+        for a in g["accountIds"]:
+            if a not in shared_accounts:
+                total += acct_by_id.get(a, {}).get("balance", 0)
+            elif g.get("targetAmount") is not None:
+                total += claimed_per_account.get((g["id"], a), 0)
+            else:
+                total += leftover_per_account[a]
+        current_by_goal[g["id"]] = total
+    return current_by_goal
+
+
+def calculate_goal_states(
+    budget,
+    accounts,
+    month_has_activity,
+    spend,
+    spendable,
+    spendable_surplus,
+    available,
+    surplus,
+    observed_net,
+    today,
+):
+    acct_by_id = {a["id"]: a for a in accounts}
+    shared_savings_current = allocate_shared_savings(budget.get("goals", []), acct_by_id)
+    states = []
+    for goal in budget.get("goals", []):
+        state = {
+            "id": goal["id"],
+            "name": goal["name"],
+            "type": goal["type"],
+            "status": "informational",
+            "currentAmount": None,
+            "targetAmount": cents(goal.get("targetAmount")),
+            "remainingAmount": None,
+            "monthlyTarget": cents(goal.get("monthlyTarget")),
+            "projectedAmount": None,
+            "summaryLines": [],
+            "note": goal.get("note") or None,
+        }
+        lines = state["summaryLines"]
+        if goal["type"] == "cashflow-guardrail":
+            use_spendable = (
+                goal.get("basis")
+                in ("take-home-minus-savings", "spendable-after-autosave")
+                and spendable is not None
+            )
+            ceiling = spendable if use_spendable else available
+            left = spendable_surplus if use_spendable else surplus
+            after = "rent and the savings target" if use_spendable else "rent"
+            state["currentAmount"] = cents(spend if month_has_activity else 0)
+            state["targetAmount"] = cents(ceiling)
+            state["remainingAmount"] = cents(left)
+            if not month_has_activity:
+                state["status"] = "waiting"
+                if ceiling is not None:
+                    lines.append(
+                        f"On plan, about {money(ceiling)} is spendable this month after {after}. "
+                        "Import this month's transactions to track against it."
+                    )
+                else:
+                    lines.append("Waiting on this month's transactions.")
+            elif left is not None and left >= 0:
+                state["status"] = "on-track"
+                lines.append(
+                    f"Holding. After {after} and {money(spend)} of spending, {money(left)} of the "
+                    "spendable money is left."
+                )
+            elif left is not None:
+                state["status"] = "broken"
+                lines.append(
+                    f"**Broken this month.** Spending ran {money(abs(left))} past the "
+                    f"{money(ceiling)} spendable after {after}."
+                )
+            elif observed_net >= 0:
+                state["status"] = "on-track"
+                state["remainingAmount"] = cents(observed_net)
+                lines.append(f"Holding. Net this month is {money(observed_net)}.")
+            else:
+                state["status"] = "broken"
+                state["remainingAmount"] = cents(observed_net)
+                lines.append(
+                    f"**Broken this month.** Net is {money(observed_net)}. Spend ran past money in."
+                )
+        elif goal["type"] == "pay-in-full":
+            cards = [
+                acct_by_id[a]
+                for a in goal.get("accountIds", [])
+                if a in acct_by_id
+            ]
+            current = sum(card["balance"] for card in cards)
+            known_statement_due = [
+                statement_amount_due(card, today)
+                for card in cards
+                if statement_amount_due(card, today) is not None
+            ]
+            statement_due = sum(known_statement_due) if known_statement_due else None
+            statuses = {
+                statement_payment_status(card, today) or "unknown"
+                for card in cards
+                if card.get("balance", 0) < 0 or card.get("statementBalance") is not None
+            }
+            cash = sum(
+                acct_by_id[a]["balance"]
+                for a in goal.get("coverFromAccountIds", [])
+                if a in acct_by_id
+            )
+            state["currentAmount"] = cents(statement_due)
+            state["currentBalanceAmount"] = cents(current)
+            state["statementAmountDue"] = cents(statement_due)
+            state["targetAmount"] = 0.0
+            state["remainingAmount"] = cents(cash + current)
+            lines.append(
+                f"Current card balances total {money(current)}. Latest statements still due: "
+                f"{'unknown' if statement_due is None else money(statement_due)}. "
+                f"Cash on hand to cover all current balances: {money(cash)}."
+            )
+            if "unpaid" in statuses:
+                state["status"] = "attention"
+                lines.append("At least one statement still needs payment.")
+            elif "unknown" in statuses:
+                state["status"] = "unknown"
+                lines.append("At least one card has no confirmed statement-payment status.")
+            elif "scheduled" in statuses:
+                state["status"] = "scheduled"
+                lines.append("All open statement amounts are scheduled for payment.")
+            else:
+                state["status"] = "paid"
+                lines.append("Every tracked statement is paid for its current cycle.")
+            if cash + current >= 0:
+                lines.append("Cash also covers clearing every current card balance.")
+            elif state["status"] == "attention":
+                # Don't let a cash shortfall clobber the unpaid-statement
+                # signal in the single status field — "attention" is already
+                # the most actionable state a consumer reading status alone
+                # can see. The shortfall is still surfaced in the text.
+                lines.append(
+                    f"**Also short by {money(abs(cash + current))}** to clear all current card "
+                    "balances right now, on top of at least one unpaid statement."
+                )
+            else:
+                state["status"] = "short"
+                lines.append(
+                    f"**Short by {money(abs(cash + current))}** to clear all current card balances right now."
+                )
+            for card in cards:
+                due = card.get("statementDueDate") or card.get("dueDate")
+                statement = statement_amount_due(card, today)
+                status = statement_payment_status(card, today) or "unknown"
+                amount = "unknown" if statement is None else money(statement)
+                due_text = f", due {due}" if due else ""
+                lines.append(
+                    f"- {card['name']}: statement {status}, {amount} remaining{due_text}; "
+                    f"current balance {money(card['balance'])}"
+                )
+        elif goal["type"] == "debt-payoff":
+            current = sum(
+                acct_by_id[a]["balance"]
+                for a in goal.get("accountIds", [])
+                if a in acct_by_id
+            )
+            start = goal.get("startingBalance") or current
+            paid = current - start
+            state["currentAmount"] = cents(current)
+            state["targetAmount"] = 0.0
+            state["remainingAmount"] = cents(abs(current))
+            state["status"] = "complete" if current >= 0 else "in-progress"
+            lines.append(
+                f"Current balance across cards: {money(current)}. Started at {money(start)}. "
+                f"Paid down {money(paid)}."
+            )
+            if goal.get("targetDate"):
+                target_date = dt.date.fromisoformat(goal["targetDate"])
+                months = max(
+                    1,
+                    (target_date.year - today.year) * 12
+                    + (target_date.month - today.month),
+                )
+                needed = abs(current) / months
+                state["monthlyTarget"] = cents(needed)
+                lines.append(
+                    f"To clear it by {goal['targetDate']} ({months} months), "
+                    f"pay about {money(needed)}/month."
+                )
+        elif goal["type"] == "savings":
+            if goal["id"] in shared_savings_current:
+                current = shared_savings_current[goal["id"]]
+            else:
+                current = sum(
+                    acct_by_id[a]["balance"]
+                    for a in goal.get("accountIds", [])
+                    if a in acct_by_id
+                )
+            target = goal.get("targetAmount")
+            state["currentAmount"] = cents(current)
+            if target:
+                pct = 100 * current / target
+                state["remainingAmount"] = cents(target - current)
+                state["status"] = "complete" if current >= target else "in-progress"
+                lines.append(
+                    f"Held {money(current)} of {money(target)} ({pct:.0f}%)."
+                )
+            elif goal.get("trackSurplus"):
+                monthly_target = goal.get("monthlyTarget")
+                if monthly_target and spendable_surplus is not None and month_has_activity:
+                    net_saved = monthly_target + spendable_surplus
+                    state["projectedAmount"] = cents(net_saved)
+                    if net_saved >= monthly_target:
+                        state["status"] = "on-track"
+                        lines.append(
+                            f"360 savings holds {money(current)}. Target +{money(monthly_target)}/month; "
+                            f"this month you are on track to net {money(net_saved)}."
+                        )
+                    elif net_saved >= 0:
+                        state["status"] = "short"
+                        lines.append(
+                            f"360 savings holds {money(current)}. Target +{money(monthly_target)}/month; "
+                            f"this month lands near {money(net_saved)} net, short of it."
+                        )
+                    else:
+                        state["status"] = "broken"
+                        lines.append(
+                            f"360 savings holds {money(current)}. Target +{money(monthly_target)}/month, "
+                            f"but this month's spending puts net savings near {money(net_saved)}: "
+                            "drawing the reserve down, not adding."
+                        )
+                elif monthly_target:
+                    state["status"] = "waiting"
+                    lines.append(
+                        f"360 savings holds {money(current)}. Target +{money(monthly_target)}/month net. "
+                        "Import this month's spending to see if you hit it."
+                    )
+                else:
+                    lines.append(f"360 savings holds {money(current)}.")
+            else:
+                state["status"] = "unset"
+                lines.append(
+                    f"Held {money(current)}. Set a targetAmount to track progress."
+                )
+        elif goal["type"] == "contribution-limit":
+            # Deliberately not account-balance-driven: a retirement account's
+            # balance moves with the market, so it is not a proxy for how
+            # much was actually contributed this year. contributedYearToDate
+            # is a number you own and update by hand, the same way the
+            # household shared flag and account balances are self-reported
+            # rather than inferred from a figure that means something else.
+            contributed = goal.get("contributedYearToDate") or 0
+            limit = goal.get("annualLimit")
+            state["currentAmount"] = cents(contributed)
+            state["targetAmount"] = cents(limit)
+            year = goal.get("contributionYear")
+            year_note = f" for {year}" if year else ""
+            if limit:
+                remaining = limit - contributed
+                state["remainingAmount"] = cents(remaining)
+                pct = 100 * contributed / limit
+                state["status"] = "complete" if contributed >= limit else "in-progress"
+                lines.append(
+                    f"Contributed {money(contributed)} of {money(limit)}{year_note} ({pct:.0f}%). "
+                    f"Room left: {money(max(remaining, 0))}."
+                )
+            else:
+                state["status"] = "unset"
+                lines.append(
+                    f"Contributed {money(contributed)}{year_note}. Set annualLimit to track against a ceiling."
+                )
+        states.append(state)
+    return states
+
+
+def calculate_cash_position(accounts, txns, budget, liquid, today):
+    """What is actually free after money already promised to someone else.
+
+    The monthly plan already subtracts rent and the savings target from
+    income to derive a spending ceiling. That is the planning side. This is
+    the balance side: liquid cash is a raw account total that still holds
+    money committed to a rent check or a card statement that has not left
+    yet, so between roughly the 25th and the 4th it overstates what is
+    genuinely yours.
+
+    Two horizons, because two different questions get asked. Before the next
+    payday answers "can I spend this today". The full horizon answers "what
+    is left once everything I already know about has gone", which is the one
+    that catches a month-end rent sitting past the next paycheck.
+
+    An obligation nobody has confirmed is never counted as zero. It lands in
+    unknownObligationCount instead, so the free figures are understated by a
+    missing fact rather than silently inflated by one.
+    """
+    payday = next_payday(budget, today)
+    horizon_end = today + dt.timedelta(days=CASH_HORIZON_DAYS)
+    obligations = []
+
+    for fixed_cost in budget.get("fixedCosts", []):
+        for due in fixed_cost_due_dates(fixed_cost, today, horizon_end):
+            # Priced at each due date, not once at today. A scheduled change
+            # inside the horizon (rent ending, a rate rising) has to move the
+            # obligation it actually applies to, or the horizon reports a
+            # cost that will not be charged.
+            amount = effective_amount(fixed_cost, due)
+            if not amount:
+                continue
+            cleared_on = fixed_cost_cleared_on(fixed_cost, amount, due, txns)
+            if cleared_on is not None:
+                status = "cleared"
+            elif due < today:
+                status = "outstanding"
+            else:
+                status = "scheduled"
+            obligations.append(
+                {
+                    "id": f"{fixed_cost['id']}-{due.isoformat()}",
+                    "name": fixed_cost.get("name") or fixed_cost["id"],
+                    "kind": "fixed-cost",
+                    "amount": cents(abs(amount)),
+                    "dueDate": due.isoformat(),
+                    "status": status,
+                    "clearedOn": cleared_on.isoformat() if cleared_on else None,
+                    "beforeNextPayday": bool(payday and due <= payday),
+                }
+            )
+
+    for account in accounts:
+        if account.get("type") != "credit-card" or account.get("status") == "retired":
+            continue
+        due = parse_date(account.get("statementDueDate")) or parse_date(account.get("dueDate"))
+        if statement_payment_status(account, today) is None:
+            # Never tracked through statement cycles at all: no status, no
+            # statement balance, nothing to reason about. A card carrying a
+            # real balance is still money owed, so it is reported as unknown
+            # rather than skipped. Skipping it would let a card nobody has
+            # confirmed read as if it owed nothing, which is the one failure
+            # this whole block exists to prevent.
+            if account.get("balance", 0) >= 0:
+                continue
+            obligations.append(
+                {
+                    "id": account["id"],
+                    "name": account.get("name") or account["id"],
+                    "kind": "card-statement",
+                    "amount": None,
+                    "dueDate": due.isoformat() if due else None,
+                    "status": "unknown",
+                    "clearedOn": None,
+                    "beforeNextPayday": False,
+                }
+            )
+            continue
+        amount_due = statement_amount_due(account, today)
+        if amount_due == 0:
+            # A paid statement is not an upcoming claim on cash. Unlike a
+            # cleared fixed cost, which carries a real amount and a date
+            # worth seeing, this would be a row worth $0. Leave it out.
+            continue
+        if amount_due is None:
+            status = "unknown"
+            amount = None
+        elif due is not None and due < today:
+            status = "outstanding"
+            amount = abs(amount_due)
+        else:
+            status = "scheduled"
+            amount = abs(amount_due)
+        # A statement with no due date on file is deliberately kept rather
+        # than filtered: a cycle runs about a month, so an unpaid one lands
+        # inside this horizon even though nobody recorded when. Counting it
+        # understates free cash, which is the safe direction to be wrong in.
+        if due is not None and due > horizon_end:
+            continue
+        obligations.append(
+            {
+                "id": account["id"],
+                "name": account.get("name") or account["id"],
+                "kind": "card-statement",
+                "amount": cents(amount),
+                "dueDate": due.isoformat() if due else None,
+                "status": status,
+                "clearedOn": None,
+                # A statement with no due date on file cannot be placed
+                # relative to the next paycheck, so it is not claimed to be.
+                "beforeNextPayday": bool(payday and due and due <= payday),
+            }
+        )
+
+    obligations.sort(key=lambda o: (o["dueDate"] or "9999-12-31", o["name"]))
+    counted = [o for o in obligations if o["status"] in ("scheduled", "outstanding")]
+    committed_horizon = sum(o["amount"] or 0 for o in counted)
+    # A statement with no due date on file counts against the payday window
+    # too. It stays beforeNextPayday=False, because nobody recorded when it
+    # lands and the row should not claim otherwise, but excluding it from the
+    # total made freeBeforeNextPayday *overstate* available cash by a full
+    # statement. That is the inflating direction this function's docstring
+    # rules out, and the opposite of what the horizon math does with the same
+    # row. Only card statements can reach here without a date; fixed costs are
+    # always priced at a real due date.
+    committed_before = sum(
+        o["amount"] or 0
+        for o in counted
+        if o["beforeNextPayday"] or o["dueDate"] is None
+    )
+    unknown_count = sum(1 for o in obligations if o["status"] == "unknown")
+
+    return {
+        "asOf": today.isoformat(),
+        "liquidCash": cents(liquid),
+        "nextPayday": payday.isoformat() if payday else None,
+        "daysToNextPayday": (payday - today).days if payday else None,
+        "horizonDays": CASH_HORIZON_DAYS,
+        "obligations": obligations,
+        # Null rather than raw liquid cash when no payday can be projected
+        # (a semimonthly or monthly cadence has no fixed day count). Without
+        # a window there is nothing to measure obligations against, and
+        # reporting the untouched balance would read as "all of this is
+        # free" precisely when the calculation knows least.
+        "committedBeforeNextPayday": cents(committed_before) if payday else None,
+        "committedInHorizon": cents(committed_horizon),
+        "freeBeforeNextPayday": cents(liquid - committed_before) if payday else None,
+        "freeAfterUpcoming": cents(liquid - committed_horizon),
+        "unknownObligationCount": unknown_count,
+    }
+
+
+def calculate_state(accounts, txns, budget, reporting_month, today, generated_at):
+    """Calculate every value shared by Markdown and finance-view-v1 once."""
+    month_start, month_end = month_window(reporting_month)
+    lo, hi = month_start.isoformat(), month_end.isoformat()
+    # Two rosters, and the split matters. `all_accounts` is every account ever
+    # registered; `accounts` drops the retired ones. Retiring an account is a
+    # statement about the present: the balance is dead, so it must not land in
+    # net worth or cash position, and nobody should be told to go refresh it.
+    # It is not a statement about the past. The transactions that cleared on
+    # that account really happened, in the months they happened, and a closed
+    # month has to keep reporting the same numbers it reported when it was
+    # written. Classifying spend off the active roster alone deleted that
+    # history: retire a card and a month that broke the ceiling would quietly
+    # re-read as on-track, and the report already written to reports/ would stop
+    # reproducing. So identity questions (is this a spending account, an income
+    # account, a card, a savings account, what is it called) read the full
+    # roster, and only live-balance and live-alert questions read the active one.
+    all_accounts = accounts
+    accounts = [
+        account
+        for account in all_accounts
+        if account.get("status", "active") != "retired"
+    ]
+    spending_account_ids = {
+        account["id"]
+        for account in all_accounts
+        if account.get("includeInSpending", True)
+    }
+    income_account_ids = {
+        account["id"]
+        for account in all_accounts
+        if account.get("role") == "personal"
+        and account.get("type") in ("checking", "savings")
+        and account.get("includeInNetWorth", True)
+    }
+    ledger_txns = [
+        transaction
+        for transaction in txns
+        if transaction.get("accountId") in spending_account_ids
+        or (
+            transaction.get("accountId") in income_account_ids
+            and transaction.get("amount", 0) > 0
+            and not transaction.get("transfer")
+        )
+    ]
+    month_all = [t for t in ledger_txns if lo <= t.get("date", "") < hi]
+    month_txns = [t for t in month_all if not t.get("transfer")]
+    # Full roster on purpose: is_refund reads card_ids to tell a card refund
+    # from income, so dropping a retired card here would rewrite its historical
+    # positive rows as income and inflate every month it was open.
+    card_ids = {a["id"] for a in all_accounts if a.get("type") == "credit-card"}
+
+    pa, pl, pnet, shared, sidelined, business = net_worth(accounts)
+    refunds = [t for t in month_txns if is_refund(t, card_ids)]
+    refund_hashes = {t["hash"] for t in refunds}
+    income = sum(
+        t["amount"]
+        for t in month_txns
+        if t["amount"] > 0 and t["hash"] not in refund_hashes
+    )
+    gross_spend = sum(-t["amount"] for t in month_txns if t["amount"] < 0)
+    raw_spend = gross_spend - sum(t["amount"] for t in refunds)
+    spend = weighted_spend(month_txns, card_ids)
+    observed_net = income - spend
+
+    eff_paycheck, stated_income = effective_income(budget, month_start)
+    income_known = stated_income is not None
+    fixed_costs = budget.get("fixedCosts", [])
+    fixed_total = sum(effective_amount(fc, month_start) for fc in fixed_costs)
+    available = stated_income - fixed_total if stated_income is not None else None
+    surplus = available - spend if available is not None else None
+
+    periods_per_month = {
+        "weekly": 52 / 12,
+        "biweekly": 26 / 12,
+        "semimonthly": 2.0,
+        "monthly": 1.0,
+    }
+    pay_cadence = budget.get("payCadence")
+    allocations = budget.get("incomeAllocations", [])
+    # Also the full roster: this one only asks what type an account is, so that
+    # an allocation pointed at a since-retired savings account is still counted
+    # as savings rather than silently reclassified as checking.
+    savings_ids = {a["id"] for a in all_accounts if a.get("type") == "savings"}
+    per_check_to_checking = sum(
+        allocation["amount"]
+        for allocation in allocations
+        if allocation["accountId"] not in savings_ids
+    )
+    per_check_to_savings = sum(
+        allocation["amount"]
+        for allocation in allocations
+        if allocation["accountId"] in savings_ids
+    )
+    ppm = periods_per_month.get(pay_cadence) if pay_cadence and income_known else None
+    monthly_to_checking = per_check_to_checking * ppm if ppm else None
+    monthly_to_savings = per_check_to_savings * ppm if ppm else None
+    savings_target = budget.get("monthlySavingsTarget") or 0
+    spendable = (
+        stated_income - fixed_total - savings_target if income_known else None
+    )
+    spendable_surplus = spendable - spend if spendable is not None else None
+    if not month_txns:
+        plan_status = "empty"
+    elif spendable_surplus is not None:
+        plan_status = "on-track" if spendable_surplus >= 0 else "over-budget"
+    else:
+        plan_status = "observed-surplus" if observed_net >= 0 else "observed-deficit"
+
+    month_days = (month_end - month_start).days
+    if today < month_start:
+        days_elapsed = 0
+    elif today >= month_end:
+        days_elapsed = month_days
+    else:
+        days_elapsed = (today - month_start).days + 1
+    days_remaining = month_days - days_elapsed
+    elapsed_ratio = days_elapsed / month_days if month_days else 0
+
+    # The ceiling projected onto the days it still has to cover, recomputed on
+    # every refresh: spend more today and tomorrow's number shrinks, spend less
+    # and it grows, and it always lands exactly on the monthly ceiling.
+    #
+    # Today counts as a day still to cover. Whatever was spent earlier today is
+    # already inside `spend`, so what is left has to carry the rest of today
+    # too. On the last day of the month the denominator is 1 and the day's
+    # budget is everything left, which is also what keeps days_remaining == 0
+    # from dividing by zero.
+    #
+    # dailyBudget * daysLeftIncludingToday reconciles to monthlyPlan.safeToSpend
+    # (within the half-cent per day that rounding the published rate costs), and
+    # that invariant is the point: the daily number is a projection of the one
+    # guardrail, never a second opinion about it. It holds because both sides
+    # read the same full-month `spend`. So a back-dated --as-of moves the day
+    # math without moving the spend, the same asymmetry elapsed_ratio already
+    # has. --as-of is an inspection override, not a replay of that date.
+    month_last_day = month_end - dt.timedelta(days=1)
+    in_current_month = month_start <= today < month_end
+    if today < month_start:
+        days_left_incl_today = month_days
+    elif today >= month_end:
+        days_left_incl_today = 0
+    else:
+        days_left_incl_today = days_remaining + 1
+
+    flat_daily_pace = (
+        spendable / month_days if spendable is not None and month_days else None
+    )
+    daily_budget = (
+        spendable_surplus / days_left_incl_today
+        if spendable_surplus is not None and days_left_incl_today
+        else None
+    )
+
+    # Weeks run Monday to Sunday and clamp to the reporting month, because the
+    # ceiling is monthly: a week straddling the boundary only gets to spend the
+    # days that fall inside it. 2026-08-31 is a Monday, so August's last week is
+    # a single in-month day; weekDaysInMonth is what lets the UI say so instead
+    # of looking broken.
+    if in_current_month:
+        week_start = max(today - dt.timedelta(days=today.weekday()), month_start)
+        week_end = min(today + dt.timedelta(days=6 - today.weekday()), month_last_day)
+        week_days_in_month = (week_end - week_start).days + 1
+        days_left_in_week = (week_end - today).days + 1
+        spent_this_week = weighted_spend(
+            [
+                transaction
+                for transaction in month_txns
+                if week_start.isoformat()
+                <= transaction.get("date", "")
+                <= today.isoformat()
+            ],
+            card_ids,
+        )
+        spent_today = weighted_spend(
+            [
+                transaction
+                for transaction in month_txns
+                if transaction.get("date", "") == today.isoformat()
+            ],
+            card_ids,
+        )
+    else:
+        week_start = None
+        week_end = None
+        week_days_in_month = 0
+        days_left_in_week = 0
+        spent_this_week = 0.0
+        spent_today = 0.0
+
+    weekly_budget_remaining = (
+        daily_budget * days_left_in_week
+        if daily_budget is not None and week_start is not None
+        else None
+    )
+    weekly_rate = daily_budget * 7 if daily_budget is not None else None
+
+    if spendable is None:
+        pacing_status = "no-income"
+    elif days_left_incl_today == 0:
+        pacing_status = "closed"
+    elif spendable_surplus is not None and spendable_surplus < 0:
+        pacing_status = "over"
+    elif (
+        daily_budget is not None
+        and flat_daily_pace is not None
+        and daily_budget < flat_daily_pace
+    ):
+        pacing_status = "tight"
+    else:
+        pacing_status = "comfortable"
+
+    by_cat = {}
+    by_cat_share = {}
+    for transaction in month_txns:
+        if transaction["amount"] < 0:
+            impact = -transaction["amount"]
+        elif is_refund(transaction, card_ids):
+            impact = -transaction["amount"]
+        else:
+            continue
+        category = transaction.get("category") or "other"
+        by_cat[category] = by_cat.get(category, 0) + impact
+        by_cat_share[category] = (
+            by_cat_share.get(category, 0) + impact * wt(transaction)
+        )
+
+    category_states = []
+    category_budgets = budget.get("categoryBudgets", {})
+    category_names = set(by_cat) | set(category_budgets)
+    for category in sorted(category_names, key=lambda c: (-by_cat.get(c, 0), c)):
+        raw = by_cat.get(category, 0)
+        personal = by_cat_share.get(category, raw)
+        ceiling = category_budgets.get(category)
+        remaining = ceiling - personal if ceiling is not None else None
+        percent_used = 100 * personal / ceiling if ceiling else None
+        expected = ceiling * elapsed_ratio if ceiling is not None else None
+        overage = max(0, personal - ceiling) if ceiling is not None else None
+        if ceiling is None:
+            status = "no-ceiling"
+        elif personal > ceiling:
+            status = "over-ceiling"
+        elif days_elapsed and personal > expected:
+            status = "over-pace"
+        else:
+            status = "within"
+        category_states.append(
+            {
+                "category": category,
+                "rawSpend": cents(raw),
+                "personalSpend": cents(personal),
+                "ceiling": cents(ceiling),
+                "remaining": cents(remaining),
+                "percentUsed": None if percent_used is None else round(percent_used, 1),
+                "expectedSpendToDate": cents(expected),
+                "overage": cents(overage),
+                "status": status,
+            }
+        )
+
+    cliff = income_cliff(budget)
+    liquid = sum(
+        a["balance"]
+        for a in accounts
+        if a["role"] == "personal"
+        and a["kind"] == "asset"
+        and a.get("type") in ("checking", "savings")
+    )
+    runway_months = None
+    post_cliff_burn = None
+    cliff_date = None
+    if cliff:
+        cliff_date = dt.date.fromisoformat(cliff["effective"])
+        post_fixed = sum(effective_amount(fc, cliff_date) for fc in fixed_costs)
+        recent = []
+        year, month = today.year, today.month
+        for _ in range(3):
+            month -= 1
+            if month == 0:
+                month, year = 12, year - 1
+            recent_start = dt.date(year, month, 1)
+            recent_end = dt.date(
+                year + (month == 12), (month % 12) + 1, 1
+            )
+            recent_txns = [
+                t
+                for t in ledger_txns
+                if recent_start.isoformat() <= t.get("date", "") < recent_end.isoformat()
+                and not t.get("transfer")
+            ]
+            if recent_txns:
+                recent.append(weighted_spend(recent_txns, card_ids))
+        typical = sum(recent) / len(recent) if recent else 0
+        post_cliff_burn = post_fixed + typical
+        if post_cliff_burn > 0:
+            runway_months = liquid / post_cliff_burn
+
+    gaps = []
+    stale_facts = []
+    valid_transaction_dates = [
+        parsed
+        for parsed in (parse_date(t.get("date")) for t in ledger_txns)
+        if parsed
+    ]
+    latest_transaction = max(valid_transaction_dates) if valid_transaction_dates else None
+    invalid_transaction_dates = len(ledger_txns) - len(valid_transaction_dates)
+    transaction_age = (
+        max(0, (today - latest_transaction).days) if latest_transaction else None
+    )
+    if latest_transaction is None:
+        transaction_status = "missing"
+        add_gap(
+            gaps,
+            "transactions.feed-missing",
+            "Transaction feed missing",
+            "No valid transaction date is available.",
+            "transactions",
+        )
+        stale_facts.append(
+            {
+                "scope": "transactions",
+                "field": "latestDate",
+                "status": "missing",
+                "asOf": None,
+                "ageDays": None,
+                "message": "No valid transaction date is available.",
+            }
+        )
+    elif transaction_age > FRESHNESS_DAYS:
+        transaction_status = "stale"
+        message = (
+            f"Newest transaction is {transaction_age} day(s) old "
+            f"({latest_transaction.isoformat()})."
+        )
+        add_gap(
+            gaps,
+            "transactions.feed-stale",
+            "Transaction feed stale",
+            message,
+            "transactions",
+        )
+        stale_facts.append(
+            {
+                "scope": "transactions",
+                "field": "latestDate",
+                "status": "stale",
+                "asOf": latest_transaction.isoformat(),
+                "ageDays": transaction_age,
+                "message": message,
+            }
+        )
+    else:
+        transaction_status = "current"
+    if invalid_transaction_dates:
+        add_gap(
+            gaps,
+            "transactions.invalid-dates",
+            "Invalid transaction dates",
+            f"{invalid_transaction_dates} transaction(s) have a non-ISO date.",
+            "transactions",
+        )
+    if not month_all:
+        add_gap(
+            gaps,
+            "transactions.reporting-month-empty",
+            "Reporting month empty",
+            f"No transactions are recorded for {reporting_month}.",
+            "transactions",
+        )
+
+    if not accounts:
+        add_gap(
+            gaps,
+            "accounts.registry-empty",
+            "Account registry empty",
+            "No accounts are available for net-worth or freshness calculations.",
+            "accounts",
+        )
+
+    account_freshness = []
+    account_summaries = []
+    account_dates = []
+    actions = []
+    alerts = []
+    stale_account_count = 0
+    missing_account_count = 0
+    for account in accounts:
+        as_of = parse_date(account.get("asOf"))
+        if account.get("balanceFreshness") == "stable-until-changed":
+            age = max(0, (today - as_of).days) if as_of else None
+            freshness_status = "stable"
+            if as_of:
+                account_dates.append(as_of)
+        elif as_of:
+            account_dates.append(as_of)
+            age = max(0, (today - as_of).days)
+            freshness_status = "stale" if age > FRESHNESS_DAYS else "current"
+        else:
+            age = None
+            freshness_status = "missing" if not account.get("asOf") else "invalid"
+        account_freshness.append(
+            {
+                "accountId": account["id"],
+                "accountName": account["name"],
+                "asOf": account.get("asOf") or None,
+                "ageDays": age,
+                "status": freshness_status,
+            }
+        )
+        include_in_net_worth = account.get("includeInNetWorth", True)
+        include_in_spending = account.get("includeInSpending", True)
+        if include_in_spending:
+            classification = "spending"
+        elif include_in_net_worth:
+            classification = "net-worth-only"
+        else:
+            classification = "excluded"
+        payment_status = statement_payment_status(account, today)
+        amount_due = statement_amount_due(account, today)
+        account_summaries.append(
+            {
+                "accountId": account["id"],
+                "name": account["name"],
+                "institution": account.get("institution"),
+                "kind": account["kind"],
+                "type": account["type"],
+                "role": account["role"],
+                "balance": cents(account["balance"]),
+                "statementBalance": cents(account.get("statementBalance")),
+                "statementAmountDue": cents(amount_due),
+                "statementClosingDate": account.get("statementClosingDate"),
+                "statementDueDate": account.get("statementDueDate") or account.get("dueDate"),
+                "statementPaymentStatus": payment_status,
+                "statementStatusAsOf": account.get("statementStatusAsOf"),
+                "lastPaymentAmount": cents(account.get("lastPaymentAmount")),
+                "lastPaymentDate": account.get("lastPaymentDate"),
+                "asOf": account.get("asOf") or None,
+                "freshnessStatus": freshness_status,
+                "includeInNetWorth": include_in_net_worth,
+                "includeInSpending": include_in_spending,
+                "classification": classification,
+            }
+        )
+        raw_statement_balance = account.get("statementBalance")
+        if (
+            account.get("type") == "credit-card"
+            and raw_statement_balance is not None
+            and float(raw_statement_balance) > 0
+        ):
+            message = (
+                f"{account['name']} has a positive statementBalance "
+                f"({raw_statement_balance!r}); liability balances must be zero or "
+                "negative. Fix it in data/accounts.json."
+            )
+            add_gap(
+                gaps,
+                "accounts.statement-balance-invalid",
+                "Card statement balance invalid",
+                message,
+                "accounts",
+                account["id"],
+            )
+        raw_payment_status = statement_payment_status(account)
+        if raw_payment_status not in (None, "unknown") and payment_status == "unknown":
+            message = (
+                f"{account['name']} statement payment status is older than "
+                f"{STATEMENT_FRESHNESS_DAYS} days or has no valid status date. "
+                "Refresh the latest statement cycle before relying on it."
+            )
+            add_gap(
+                gaps,
+                "accounts.statement-status-stale",
+                "Card statement status stale",
+                message,
+                "accounts",
+                account["id"],
+            )
+            status_as_of = parse_date(account.get("statementStatusAsOf"))
+            status_age = (
+                max(0, (today - status_as_of).days) if status_as_of else None
+            )
+            stale_facts.append(
+                {
+                    "scope": "account",
+                    "accountId": account["id"],
+                    "field": "statementPaymentStatus",
+                    "status": "stale",
+                    "asOf": account.get("statementStatusAsOf"),
+                    "ageDays": status_age,
+                    "message": message,
+                }
+            )
+            add_action(actions, account, "refresh-statement", "needed", message, today=today)
+        if freshness_status == "stale":
+            stale_account_count += 1
+            message = (
+                f"{account['name']} balance is {age} day(s) old "
+                f"(asOf {account['asOf']})."
+            )
+            add_gap(
+                gaps,
+                "accounts.balance-stale",
+                "Account balance stale",
+                message,
+                "accounts",
+                account["id"],
+            )
+            stale_facts.append(
+                {
+                    "scope": "account",
+                    "accountId": account["id"],
+                    "field": "balance",
+                    "status": "stale",
+                    "asOf": account["asOf"],
+                    "ageDays": age,
+                    "message": message,
+                }
+            )
+            add_action(
+                actions,
+                account,
+                "refresh-balance",
+                "needed",
+                message,
+                today=today,
+            )
+        elif freshness_status in ("missing", "invalid"):
+            missing_account_count += 1
+            message = f"{account['name']} has no valid balance asOf date."
+            add_gap(
+                gaps,
+                "accounts.balance-date-missing",
+                "Account balance date missing",
+                message,
+                "accounts",
+                account["id"],
+            )
+            stale_facts.append(
+                {
+                    "scope": "account",
+                    "accountId": account["id"],
+                    "field": "balance",
+                    "status": freshness_status,
+                    "asOf": account.get("asOf") or None,
+                    "ageDays": None,
+                    "message": message,
+                }
+            )
+            add_action(
+                actions,
+                account,
+                "refresh-balance",
+                "needed",
+                message,
+                today=today,
+            )
+
+        due_value = account.get("statementDueDate") or account.get("dueDate")
+        if due_value:
+            due = parse_date(due_value)
+            if due is None:
+                message = (
+                    f"{account['name']} has a non-ISO statement due date ({due_value!r}); due-date "
+                    "checks cannot run on it. Rewrite it as YYYY-MM-DD in data/accounts.json."
+                )
+                alerts.append(
+                    {
+                        "code": "account.due-date-invalid",
+                        "severity": "warning",
+                        "message": message,
+                        "accountId": account["id"],
+                    }
+                )
+                stale_facts.append(
+                    {
+                        "scope": "account",
+                        "accountId": account["id"],
+                        "field": "statementDueDate",
+                        "status": "invalid",
+                        "asOf": due_value,
+                        "ageDays": None,
+                        "message": message,
+                    }
+                )
+                add_action(
+                    actions,
+                    account,
+                    "refresh-due-date",
+                    "needed",
+                    message,
+                    due_value,
+                    today=today,
+                )
+                continue
+            days = (due - today).days
+            if days < 0 and payment_status != "paid":
+                message = (
+                    f"{account['name']} statement due date {due_value} is {-days} day(s) in the past "
+                    f"with payment status {payment_status or 'n/a'}. Refresh the statement facts in "
+                    "data/accounts.json."
+                )
+                alerts.append(
+                    {
+                        "code": "account.due-date-stale",
+                        "severity": "warning",
+                        "message": message,
+                        "accountId": account["id"],
+                    }
+                )
+                stale_facts.append(
+                    {
+                        "scope": "account",
+                        "accountId": account["id"],
+                        "field": "statementDueDate",
+                        "status": "stale",
+                        "asOf": due_value,
+                        "ageDays": -days,
+                        "message": message,
+                    }
+                )
+                add_action(
+                    actions,
+                    account,
+                    "refresh-due-date",
+                    "needed",
+                    message,
+                    due_value,
+                    days,
+                    today=today,
+                )
+                continue
+            if (
+                0 <= days <= 14
+                and amount_due is not None
+                and amount_due < 0
+                and payment_status in (None, "unpaid", "scheduled")
+                and not (days <= 7 and not account.get("autopay"))
+            ):
+                payment = account.get("minPayment")
+                extra = f", min payment {money(payment)}" if payment else ""
+                tag = " (autopay on)" if account.get("autopay") else ""
+                message = (
+                    f"{account['name']} statement {money(amount_due)} due {due_value} "
+                    f"({days} days){extra}{tag}."
+                )
+                alerts.append(
+                    {
+                        "code": "account.payment-upcoming",
+                        "severity": "info",
+                        "message": message,
+                        "accountId": account["id"],
+                    }
+                )
+                add_action(
+                    actions,
+                    account,
+                    "review-payment",
+                    "upcoming",
+                    message,
+                    due_value,
+                    days,
+                    today=today,
+                )
+            if (
+                0 <= days <= 7
+                and amount_due is not None
+                and amount_due < 0
+                and payment_status in (None, "unpaid")
+                and not account.get("autopay")
+            ):
+                payment = account.get("minPayment")
+                extra = f", min payment {money(payment)}" if payment else ""
+                message = (
+                    f"{account['name']} statement {money(amount_due)} is due {due_value} "
+                    f"({days} days){extra} with autopay OFF: this payment does not happen "
+                    "unless you make it."
+                )
+                alerts.append(
+                    {
+                        "code": "account.payment-manual",
+                        "severity": "urgent",
+                        "message": message,
+                        "accountId": account["id"],
+                    }
+                )
+                add_action(
+                    actions,
+                    account,
+                    "make-payment",
+                    "urgent",
+                    message,
+                    due_value,
+                    days,
+                    today=today,
+                )
+            if (
+                days > 14
+                and amount_due is not None
+                and amount_due < 0
+                and payment_status == "unpaid"
+            ):
+                # A confirmed-unpaid statement further out than the 14-day
+                # window used to produce nothing at all: no alert, no action,
+                # only a row in obligations that the alert surfaces never read.
+                # A card owing real money was invisible to every warning path
+                # for the first week or two of its cycle, which is exactly when
+                # there is still room to plan the payment. This became
+                # reachable when Plaid Liabilities began supplying statement
+                # facts early in the cycle instead of after the fact. Scope is
+                # deliberately `unpaid` alone: `scheduled` is benign this far
+                # out, and an untracked legacy card (status None) has no
+                # statement to call unpaid, so including it would fire on every
+                # ordinary carried balance a month before anything is due.
+                tag = " (autopay on)" if account.get("autopay") else \
+                    " with autopay OFF: it does not happen unless you make it"
+                message = (
+                    f"{account['name']} statement {money(amount_due)} is unpaid, "
+                    f"due {due_value} ({days} days){tag}."
+                )
+                alerts.append(
+                    {
+                        "code": "account.payment-outstanding",
+                        "severity": "info",
+                        "message": message,
+                        "accountId": account["id"],
+                    }
+                )
+                add_action(
+                    actions,
+                    account,
+                    "review-payment",
+                    # The finance-view-v1 schema fixes this enum at
+                    # needed|upcoming|urgent, so this is "upcoming", not a new
+                    # value invented for the wider window.
+                    "upcoming",
+                    message,
+                    due_value,
+                    days,
+                    today=today,
+                )
+        elif (
+            account.get("type") == "credit-card"
+            and account.get("balance", 0) < 0
+            and not (payment_status == "paid" and account.get("statementBalance") is not None)
+        ):
+            add_gap(
+                gaps,
+                "accounts.statement-details-missing",
+                "Card statement details missing",
+                f"{account['name']} has a current balance but no statement due date. "
+                "Current balance does not prove that a statement payment is due.",
+                "accounts",
+                account["id"],
+            )
+
+        directive_since = parse_date(account.get("spendingDirectiveSince"))
+        if account.get("spendingDirective") == "redirect" and directive_since:
+            redirected = [
+                transaction
+                for transaction in month_txns
+                if transaction.get("accountId") == account["id"]
+                and transaction.get("amount", 0) < 0
+                and transaction.get("date", "") >= directive_since.isoformat()
+            ]
+            if redirected:
+                count = len(redirected)
+                message = (
+                    f"{count} purchase(s) landed on {account['name']} on or after "
+                    f"{directive_since.isoformat()}. Redirect future spending to another "
+                    "active card."
+                )
+                alerts.append(
+                    {
+                        "code": "account.spending-redirect",
+                        "severity": "urgent",
+                        "message": message,
+                        "accountId": account["id"],
+                    }
+                )
+                add_action(
+                    actions,
+                    account,
+                    "redirect-spending",
+                    "urgent",
+                    message,
+                    today=today,
+                )
+
+    # A card that no pay-in-full goal lists is counted in net worth and dropped
+    # from the payoff math, so one report prints two card totals that disagree
+    # by exactly that card's balance, and the smaller one reads as the answer.
+    # This is not hypothetical: a newly onboarded card was left out of the
+    # goal, understating the shortfall by its whole balance while every
+    # validator passed. The goal roster is hand-maintained in budget.json,
+    # so nothing else notices when a card joins or leaves.
+    payoff_covered = {
+        acct_id
+        for goal in budget.get("goals", [])
+        if goal.get("type") == "pay-in-full"
+        for acct_id in goal.get("accountIds", [])
+    }
+    for account in accounts:
+        if (
+            account.get("type") == "credit-card"
+            and account.get("role") == "personal"
+            and account.get("status", "active") != "retired"
+            and account["id"] not in payoff_covered
+        ):
+            add_gap(
+                gaps,
+                "accounts.card-outside-payoff-goal",
+                "Card missing from the pay-in-full goal",
+                (
+                    f"{account['name']} is an active personal card carrying "
+                    f"{money(account.get('balance', 0))}, but no pay-in-full goal lists it. "
+                    "Its balance counts in net worth and is missing from the card-payoff math. "
+                    "Add it to a goal's accountIds in data/budget.json."
+                ),
+                "budget",
+                account["id"],
+            )
+
+    if month_txns and spendable_surplus is not None and spendable_surplus < 0:
+        alerts.append(
+            {
+                "code": "monthly-plan.over-budget",
+                "severity": "warning",
+                "message": (
+                    f"Your-share spending is {money(abs(spendable_surplus))} over the "
+                    f"{money(spendable)} spendable this month (after rent and the savings target)."
+                ),
+            }
+        )
+    elif month_txns and spendable_surplus is None and observed_net < 0:
+        alerts.append(
+            {
+                "code": "cash-flow.deficit",
+                "severity": "warning",
+                "message": (
+                    f"Spending exceeded money in this month by {money(abs(observed_net))}."
+                ),
+            }
+        )
+    if cliff:
+        cliff_days = (cliff_date - today).days
+        if 0 <= cliff_days <= 45:
+            runway_note = (
+                f" Runway about {runway_months:.1f} months."
+                if runway_months is not None
+                else ""
+            )
+            alerts.append(
+                {
+                    "code": "income.cliff-upcoming",
+                    "severity": "urgent",
+                    "message": (
+                        f"Income ends {cliff['effective']} ({cliff_days} days out) with no "
+                        f"successor on file.{runway_note} Confirm the next engagement or update "
+                        "budget.json incomeSchedule."
+                    ),
+                }
+            )
+
+    missing = []
+    if stated_income is None and not cliff:
+        missing.append("monthly take-home income (budget.json → monthlyTakeHomeIncome)")
+    allocation_sum = sum(allocation["amount"] for allocation in allocations)
+    if allocations and eff_paycheck and abs(allocation_sum - eff_paycheck) > 1:
+        missing.append(
+            f"income allocations sum {money(allocation_sum)} but checks are "
+            f"{money(eff_paycheck)}; confirm the split (budget.json → incomeAllocations)"
+        )
+    for fixed_cost in fixed_costs:
+        if fixed_cost.get("amount") is None:
+            missing.append(
+                f"{fixed_cost['name']} amount (budget.json → fixedCosts)"
+            )
+    for goal in budget.get("goals", []):
+        if (
+            goal["type"] == "savings"
+            and not goal.get("targetAmount")
+            and not goal.get("targetOptional")
+        ):
+            missing.append(
+                f"{goal['name']} target amount (budget.json → goals)"
+            )
+    for item in missing:
+        add_gap(
+            gaps,
+            "budget.input-missing",
+            "Budget input missing",
+            item,
+            "budget",
+        )
+
+    uncategorized = sum(
+        1
+        for transaction in month_txns
+        if transaction.get("category") in (None, "other")
+    )
+    if uncategorized:
+        add_gap(
+            gaps,
+            "transactions.uncategorized",
+            "Transactions uncategorized",
+            f"{uncategorized} reporting-month transaction(s) need a category.",
+            "transactions",
+        )
+
+    goals = calculate_goal_states(
+        budget,
+        accounts,
+        bool(month_txns),
+        spend,
+        spendable,
+        spendable_surplus,
+        available,
+        surplus,
+        observed_net,
+        today,
+    )
+
+    # Full roster: month_all can now carry rows from a retired account, and they
+    # should be labelled with the account they were spent on, not "Unknown".
+    account_names = {a["id"]: a["name"] for a in all_accounts}
+    normalized_transactions = []
+    for transaction in sorted(
+        month_all, key=lambda item: (item.get("date", ""), item.get("id", "")), reverse=True
+    ):
+        if transaction.get("transfer"):
+            kind = "transfer"
+            spending_impact = 0
+        elif transaction["amount"] < 0:
+            kind = "spend"
+            spending_impact = -transaction["amount"] * wt(transaction)
+        elif is_refund(transaction, card_ids):
+            kind = "refund"
+            spending_impact = -transaction["amount"] * wt(transaction)
+        else:
+            kind = "income"
+            spending_impact = 0
+        description = transaction.get("description") or ""
+        merchant = transaction.get("merchant") or description
+        normalized_transactions.append(
+            {
+                "id": transaction["id"],
+                "date": transaction["date"],
+                "accountId": transaction["accountId"],
+                "accountName": account_names.get(transaction["accountId"], "Unknown account"),
+                "description": description,
+                "merchant": merchant,
+                "searchText": F.norm(
+                    " ".join(
+                        [
+                            description,
+                            merchant,
+                            transaction.get("category") or "",
+                            transaction.get("subcategory") or "",
+                            account_names.get(transaction["accountId"], ""),
+                        ]
+                    )
+                ),
+                "amount": cents(transaction["amount"]),
+                "personalAmount": cents(transaction["amount"] * wt(transaction)),
+                "spendingImpact": cents(spending_impact),
+                "category": transaction.get("category") or "other",
+                "subcategory": transaction.get("subcategory"),
+                "kind": kind,
+                "transfer": bool(transaction.get("transfer")),
+                "shared": bool(transaction.get("shared")),
+                "personalShare": wt(transaction),
+                "source": transaction.get("source"),
+            }
+        )
+
+    fixed_cost_states = []
+    for fixed_cost in fixed_costs:
+        change = upcoming_change(fixed_cost, month_start)
+        current_amount = effective_amount(fixed_cost, month_start)
+        ceiling_after_change = (
+            stated_income
+            - (fixed_total - current_amount + change["amount"])
+            - savings_target
+            if change and stated_income is not None
+            else None
+        )
+        fixed_cost_states.append(
+            {
+                "id": fixed_cost["id"],
+                "name": fixed_cost["name"],
+                "amount": cents(current_amount),
+                "upcomingChange": (
+                    {
+                        "effective": change["effective"],
+                        "amount": cents(change["amount"]),
+                        "spendingCeilingAfterChange": cents(ceiling_after_change),
+                        "note": change.get("note") or None,
+                    }
+                    if change
+                    else None
+                ),
+            }
+        )
+
+    view = {
+        "schemaVersion": SCHEMA_VERSION,
+        "generatedAt": generated_at,
+        "reportingMonth": reporting_month,
+        "currency": budget.get("currency", "USD"),
+        "source": {
+            "reporter": "scripts/sd-fin-report",
+            "calculationAuthority": "stack-data",
+        },
+        "freshness": {
+            "thresholdDays": FRESHNESS_DAYS,
+            "transactions": {
+                "status": transaction_status,
+                "latestDate": latest_transaction.isoformat()
+                if latest_transaction
+                else None,
+                "ageDays": transaction_age,
+                "transactionCount": len(ledger_txns),
+                "reportingMonthCount": len(month_all),
+            },
+            "accounts": {
+                "status": (
+                    "missing"
+                    if not accounts or missing_account_count
+                    else "stale"
+                    if stale_account_count
+                    else "current"
+                ),
+                "oldestAsOf": min(account_dates).isoformat() if account_dates else None,
+                "newestAsOf": max(account_dates).isoformat() if account_dates else None,
+                "staleCount": stale_account_count,
+                "missingCount": missing_account_count,
+                "items": account_freshness,
+            },
+        },
+        "coverageGaps": gaps,
+        "accounts": account_summaries,
+        "monthlyPlan": {
+            "status": plan_status,
+            "statedIncome": cents(stated_income),
+            "incomeKnown": income_known,
+            "paycheckTakeHome": cents(eff_paycheck),
+            "fixedCosts": cents(fixed_total),
+            "savingsTarget": cents(savings_target),
+            "availableAfterFixedCosts": cents(available),
+            "spendingCeiling": cents(spendable),
+            "safeToSpend": cents(spendable_surplus),
+            "observedIncome": cents(income),
+            "grossSpend": cents(gross_spend),
+            "rawSpend": cents(raw_spend),
+            "personalSpend": cents(spend),
+            "personalAdjustment": cents(gross_spend - spend),
+            "observedNet": cents(observed_net),
+            "plannedSurplus": cents(surplus),
+            "daysElapsed": days_elapsed,
+            "daysRemaining": days_remaining,
+            "daysInMonth": month_days,
+            "fixedCostItems": fixed_cost_states,
+            "payCadence": pay_cadence,
+            "nextPayday": budget.get("nextPayday"),
+            "perCheckToChecking": cents(per_check_to_checking),
+            "perCheckToSavings": cents(per_check_to_savings),
+            "monthlyToChecking": cents(monthly_to_checking),
+            "monthlyToSavings": cents(monthly_to_savings),
+        },
+        "cashPosition": calculate_cash_position(accounts, txns, budget, liquid, today),
+        "pacing": {
+            "status": pacing_status,
+            "daysLeftIncludingToday": days_left_incl_today,
+            "dailyBudget": cents(daily_budget),
+            "flatDailyPace": cents(flat_daily_pace),
+            "weekStart": week_start.isoformat() if week_start else None,
+            "weekEnd": week_end.isoformat() if week_end else None,
+            "weekDaysInMonth": week_days_in_month,
+            "daysLeftInWeek": days_left_in_week,
+            "weeklyBudgetRemaining": cents(weekly_budget_remaining),
+            "weeklyRate": cents(weekly_rate),
+            "spentThisWeek": cents(spent_this_week),
+            "spentToday": cents(spent_today),
+        },
+        "netWorth": {
+            "personalAssets": cents(pa),
+            "personalLiabilities": cents(pl),
+            "personalNetWorth": cents(pnet),
+            "shared": cents(shared),
+            "sidelined": cents(sidelined),
+            "business": cents(business),
+            "liquidPersonalCash": cents(liquid),
+            "investmentAssets": cents(
+                sum(
+                    account["balance"]
+                    for account in accounts
+                    if account["role"] == "personal"
+                    and account["type"] == "investment"
+                    and account.get("includeInNetWorth", True)
+                )
+            ),
+            "creditLiabilities": cents(
+                sum(
+                    account["balance"]
+                    for account in accounts
+                    if account["role"] == "personal"
+                    and account["type"] == "credit-card"
+                    and account.get("includeInNetWorth", True)
+                )
+            ),
+            "totalPicture": cents(pnet + shared + sidelined + business),
+        },
+        "runway": {
+            "incomeCliffDate": cliff.get("effective") if cliff else None,
+            "liquidCash": cents(liquid),
+            "postCliffMonthlyBurn": cents(post_cliff_burn),
+            "months": None if runway_months is None else round(runway_months, 1),
+        },
+        "categories": category_states,
+        "goals": [
+            {key: value for key, value in goal.items() if key != "summaryLines"}
+            for goal in goals
+        ],
+        "alerts": alerts,
+        "accountActions": actions,
+        "staleFacts": stale_facts,
+        "transactions": normalized_transactions,
+    }
+    return {
+        "view": view,
+        "today": today,
+        "monthTransactions": month_txns,
+        "spendable": spendable,
+        "spendableSurplus": spendable_surplus,
+        "available": available,
+        "surplus": surplus,
+        "incomeCliff": cliff,
+        "runwayMonths": runway_months,
+        "postCliffBurn": post_cliff_burn,
+        "goals": goals,
+        "missingInputs": missing,
+    }
+
+
+def render_markdown(state):
+    """Render the established dashboard from the calculated state."""
+    view = state["view"]
+    plan = view["monthlyPlan"]
+    worth = view["netWorth"]
+    runway = view["runway"]
+    today = state["today"]
+    report_month = view["reportingMonth"]
+    month_txns = state["monthTransactions"]
+
+    lines = [
+        f"# Finance — {today.isoformat()}",
+        "",
+        f"Reporting month: {report_month}. Generated by `scripts/sd-fin-report`.",
+        "",
+        "## Net worth",
+        "",
+        "| Slice | Amount |",
+        "| --- | ---: |",
+        f"| Personal assets | {money(worth['personalAssets'])} |",
+        f"| Personal liabilities | {money(worth['personalLiabilities'])} |",
+        f"| **Personal net worth** | **{money(worth['personalNetWorth'])}** |",
+        f"| Shared (rent account) | {money(worth['shared'])} |",
+    ]
+    if worth["business"]:
+        lines.append(f"| Business (RP card) | {money(worth['business'])} |")
+    lines.extend(
+        [f"| Sidelined (off the table) | {money(worth['sidelined'])} |", ""]
+    )
+
+    if plan["statedIncome"] is not None or state["incomeCliff"]:
+        lines.extend(["## Monthly plan", ""])
+        if plan["statedIncome"] is not None:
+            lines.append(
+                f"Take-home: {money(plan['statedIncome'])} (conservative planning figure). "
+                f"Fixed costs: {money(-plan['fixedCosts'])}."
+            )
+        else:
+            lines.append(
+                f"Income is unknown for this month. Fixed costs: {money(-plan['fixedCosts'])}."
+            )
+        for fixed_cost in plan["fixedCostItems"]:
+            lines.append(f"- {fixed_cost['name']}: {money(-fixed_cost['amount'])}/month")
+            change = fixed_cost["upcomingChange"]
+            if change:
+                if change["spendingCeilingAfterChange"] is not None:
+                    lines.append(
+                        f"  - heads up: rises to {money(-change['amount'])} on "
+                        f"{change['effective']}, dropping the spending ceiling to "
+                        f"{money(change['spendingCeilingAfterChange'])}/month"
+                    )
+                else:
+                    lines.append(
+                        f"  - heads up: rises to {money(-change['amount'])} on "
+                        f"{change['effective']}."
+                    )
+        if state["incomeCliff"]:
+            lines.append(
+                f"- heads up: income ends {runway['incomeCliffDate']}. No successor income on file yet."
+            )
+            if runway["months"] is not None:
+                lines.append(
+                    f"  - runway: {money(runway['liquidCash'])} liquid cash covers about "
+                    f"{money(runway['postCliffMonthlyBurn'])}/month of burn (post-cliff rent plus "
+                    f"recent typical spending), roughly **{runway['months']:.1f} months**."
+                )
+        if plan["payCadence"] and plan["paycheckTakeHome"]:
+            pay_line = (
+                f"Paid {plan['payCadence']}, {money(plan['paycheckTakeHome'])} per check"
+            )
+            if plan["nextPayday"]:
+                pay_line += f". Next payday {plan['nextPayday']}"
+            lines.extend(["", pay_line + "."])
+            if plan["monthlyToSavings"]:
+                lines.append(
+                    f"{money(plan['perCheckToSavings'])} of each check "
+                    f"({money(plan['monthlyToSavings'])}/month) routes straight to savings, so about "
+                    "half your pay is set aside before you can spend it."
+                )
+        if plan["spendingCeiling"] is not None:
+            lines.append("")
+            lines.append(
+                f"**Spendable after rent and the {money(plan['savingsTarget'])}/mo savings target: "
+                f"{money(plan['spendingCeiling'])}/month.** (Take-home "
+                f"{money(plan['statedIncome'])}, less {money(plan['fixedCosts'])} rent, less "
+                f"{money(plan['savingsTarget'])} kept.) Spend under this and you net at least "
+                f"{money(plan['savingsTarget'])}. Household spending shared with your partner counts at half."
+            )
+            if plan["monthlyToSavings"]:
+                lines.append(
+                    f"({money(plan['monthlyToSavings'])}/mo auto-saves to the 360, but the cards are "
+                    "paid from that same account, so the real save is what you keep by staying under "
+                    "the ceiling, not the auto-save.)"
+                )
+        lines.append("")
+
+    lines.extend([f"## Cash flow for {report_month}", ""])
+    if not month_txns:
+        if plan["spendingCeiling"] is not None:
+            lines.append(
+                f"No transactions imported for this month yet. On the plan above, about "
+                f"{money(plan['spendingCeiling'])} is spendable in checking this month after the "
+                "auto-save and rent. Import an export with `scripts/sd-fin-import FILE` to track "
+                "spend against it."
+            )
+        elif plan["availableAfterFixedCosts"] is not None:
+            lines.append(
+                f"No transactions imported for this month yet. On the plan above, "
+                f"{money(plan['availableAfterFixedCosts'])} is available to spend and save after "
+                "rent. Import an export with `scripts/sd-fin-import FILE` to track spend against it."
+            )
+        else:
+            lines.append(
+                "No transactions imported for this month yet. Import an export with "
+                "`scripts/sd-fin-import FILE` to populate this section."
+            )
+    else:
+        share_note = ""
+        if abs(plan["personalAdjustment"]) > 0.005:
+            share_note = (
+                " Your share, after the 50% household split and netting card refunds: "
+                f"**{money(plan['personalSpend'])}**."
+            )
+        lines.append(
+            f"Money in: {money(plan['observedIncome'])}. Total spend: "
+            f"{money(-plan['grossSpend'])}.{share_note}"
+        )
+        if plan["safeToSpend"] is not None:
+            verdict = "on track" if plan["status"] == "on-track" else "OVER BUDGET"
+            lines.extend(
+                [
+                    "",
+                    f"Against {money(plan['spendingCeiling'])} spendable (after rent and the savings "
+                    f"target), your-share spending leaves **{money(plan['safeToSpend'])}** ({verdict}).",
+                ]
+            )
+        elif state["surplus"] is not None:
+            verdict = (
+                "on track"
+                if plan["status"] == "observed-surplus"
+                else "OVER BUDGET"
+            )
+            lines.extend(
+                [
+                    "",
+                    f"After {money(plan['fixedCosts'])} in fixed costs, your-share spending leaves a "
+                    f"surplus of **{money(state['surplus'])}** ({verdict}).",
+                ]
+            )
+    lines.append("")
+
+    pace = view["pacing"]
+    if pace["status"] in ("over", "tight", "comfortable"):
+        lines.extend(["## Today and this week", ""])
+        if pace["status"] == "over":
+            lines.append(
+                f"The monthly ceiling is already spent, by "
+                f"{money(abs(plan['safeToSpend']))}, with "
+                f"{pace['daysLeftIncludingToday']} days left to cover. Anything from "
+                f"here comes out of the {money(plan['savingsTarget'])} you meant to keep."
+            )
+        else:
+            read = (
+                "You are ahead of pace, so the rest of the month is squeezed."
+                if pace["status"] == "tight"
+                else "You are under pace, so the rest of the month has room."
+            )
+            lines.append(
+                f"**Today: {money(pace['dailyBudget'])}.** That is "
+                f"{money(plan['safeToSpend'])} spread over the "
+                f"{pace['daysLeftIncludingToday']} days still to cover, today included. "
+                f"An even pace would be {money(pace['flatDailyPace'])} a day. {read}"
+            )
+        if pace["weekStart"]:
+            clamp = (
+                ""
+                if pace["weekDaysInMonth"] == 7
+                else f" Only {pace['weekDaysInMonth']} of that week fall in this month."
+            )
+            lines.extend(
+                [
+                    "",
+                    f"Week of {pace['weekStart']} to {pace['weekEnd']}: "
+                    f"**{money(pace['weeklyBudgetRemaining'])}** across the "
+                    f"{pace['daysLeftInWeek']} days left in it, or "
+                    f"{money(pace['weeklyRate'])} at a full week of this rate.{clamp} "
+                    f"Spent this week: {money(pace['spentThisWeek'])}. Today: "
+                    f"{money(pace['spentToday'])}.",
+                ]
+            )
+        lines.append("")
+
+    if view["categories"]:
+        lines.extend(
+            [
+                "## Spending by category",
+                "",
+                "Raw is the full charge; your share applies the 50% split to household categories. "
+                "Ceilings are checked against your share.",
+                "",
+                "| Category | Spent (raw) | Your share | Ceiling | Status |",
+                "| --- | ---: | ---: | ---: | --- |",
+            ]
+        )
+        for category in view["categories"]:
+            if category["status"] == "no-ceiling":
+                status, ceiling = "no cap set", "-"
+            elif category["status"] == "over-ceiling":
+                status = f"OVER by {money(category['overage'])}"
+                ceiling = money(category["ceiling"])
+            else:
+                status, ceiling = "within", money(category["ceiling"])
+            lines.append(
+                f"| {category['category']} | {money(category['rawSpend'])} | "
+                f"{money(category['personalSpend'])} | {ceiling} | {status} |"
+            )
+        lines.append("")
+
+    lines.extend(["## Goals", ""])
+    for goal in state["goals"]:
+        lines.append(f"### {goal['name']}")
+        lines.extend(goal["summaryLines"])
+        if goal["note"]:
+            lines.append("")
+            lines.extend(f"- {item}" for item in goal["note"])
+        lines.append("")
+
+    lines.extend(["## Alerts", ""])
+    if view["alerts"]:
+        lines.extend(f"- {alert['message']}" for alert in view["alerts"])
+    else:
+        lines.append("- Nothing urgent.")
+    lines.append("")
+    if state["missingInputs"]:
+        lines.extend(
+            ["## Missing inputs", "", "Fill these to sharpen the budget:", ""]
+        )
+        lines.extend(f"- {item}" for item in state["missingInputs"])
+        lines.append("")
+    return "\n".join(lines)
+
+
+def write_json(path, view):
+    """Atomically write only the caller-selected JSON path."""
+    target = os.path.abspath(path)
+    resolved_target = os.path.realpath(target)
+    repo_root = os.path.realpath(F.ROOT)
+    reports_root = os.path.realpath(REPORTS)
+    documented_target = os.path.join(reports_root, "finance-latest.json")
+    try:
+        inside_repo = os.path.commonpath([repo_root, resolved_target]) == repo_root
+        inside_reports = (
+            os.path.commonpath([reports_root, resolved_target]) == reports_root
+        )
+    except ValueError:
+        inside_repo = inside_reports = False
+    if inside_repo and (not inside_reports or resolved_target != documented_target):
+        raise ValueError(
+            "JSON output inside the repository is allowed only at "
+            "reports/finance-latest.json"
+        )
+    if not target.lower().endswith(".json"):
+        raise ValueError("JSON output path must end in .json")
+    if os.path.islink(target):
+        raise ValueError("JSON output path must not be a symbolic link")
+    parent = os.path.dirname(target)
+    if not os.path.isdir(parent):
+        raise ValueError(f"JSON output directory does not exist: {parent}")
+    handle = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=parent, prefix=".finance-view.", delete=False
+    )
+    try:
+        with handle:
+            json.dump(view, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+        os.replace(handle.name, target)
+    except Exception:
+        try:
+            os.unlink(handle.name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--month", default=dt.date.today().strftime("%Y-%m"))
+    parser.add_argument("--no-write", action="store_true")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument(
+        "--json",
+        action="store_true",
+        help="print finance-view-v1 JSON to stdout without writing reports or data",
+    )
+    output.add_argument(
+        "--json-output",
+        metavar="PATH",
+        help="write only finance-view-v1 JSON to a caller-selected local path",
+    )
+    parser.add_argument(
+        "--as-of",
+        help=argparse.SUPPRESS,
+    )
+    args = parser.parse_args()
+    if args.no_write and args.json_output:
+        parser.error("--no-write cannot be combined with --json-output")
+
+    try:
+        month_window(args.month)
+        today = dt.date.fromisoformat(args.as_of) if args.as_of else dt.date.today()
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    accounts = F.load("accounts.json")
+    transactions = F.load("transactions.json")
+    budget = F.load("budget.json")
+    generated_at = (
+        dt.datetime.now(dt.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    state = calculate_state(
+        accounts,
+        transactions,
+        budget,
+        args.month,
+        today,
+        generated_at,
+    )
+    view = state["view"]
+
+    if args.json:
+        json.dump(view, sys.stdout, indent=2, ensure_ascii=False)
+        sys.stdout.write("\n")
+        return
+    if args.json_output:
+        try:
+            write_json(args.json_output, view)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(f"Wrote finance-view-v1 JSON to {os.path.abspath(args.json_output)}.", file=sys.stderr)
+        return
+
+    report = render_markdown(state)
+    sys.stdout.write(report + "\n")
+    if args.no_write:
+        return
+
+    os.makedirs(REPORTS, exist_ok=True)
+    dated = os.path.join(REPORTS, f"{today.isoformat()}-finance.md")
+    with open(dated, "w", encoding="utf-8") as handle:
+        handle.write(report + "\n")
+    with open(os.path.join(REPORTS, "finance-latest.md"), "w", encoding="utf-8") as handle:
+        handle.write(report + "\n")
+
+    worth = view["netWorth"]
+    snapshots = F.load("net-worth.json")
+    snapshot = {
+        "date": today.isoformat(),
+        "personalAssets": worth["personalAssets"],
+        "personalLiabilities": worth["personalLiabilities"],
+        "personalNetWorth": worth["personalNetWorth"],
+        "sharedAssets": worth["shared"],
+        "businessLiabilities": worth["business"],
+        "sidelinedAssets": worth["sidelined"],
+        "totalPicture": worth["totalPicture"],
+        "source": "sd-fin-report",
+    }
+    if not snapshots or snapshots[-1]["date"] != today.isoformat():
+        snapshots.append(snapshot)
+    else:
+        snapshots[-1] = {**snapshots[-1], **snapshot}
+    F.save("net-worth.json", snapshots)
+    print(
+        f"\nWrote {dated} and reports/finance-latest.md, updated data/net-worth.json.",
+        file=sys.stderr,
+    )
+
+
+if __name__ == "__main__":
+    main()

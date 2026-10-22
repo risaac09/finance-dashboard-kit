@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""sd-fin-import — ingest a bank or card export into data/transactions.json.
+
+Usage:
+  scripts/sd-fin-import FILE [--account acct-id] [--flip] [--dry-run]
+
+FILE may be CSV, OFX, or QFX. The account is auto-detected from the file name
+when possible; pass --account to set it explicitly. --flip negates every
+amount, for exports where purchases are positive. Transactions are deduplicated
+by hash, so re-importing an overlapping export is safe.
+
+Sign convention after import: negative = money out, positive = money in.
+"""
+
+import argparse
+import csv
+import datetime as dt
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import finlib as F
+
+
+def parse_date(raw):
+    raw = (raw or "").strip()
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y", "%Y/%m/%d", "%d-%b-%Y", "%m-%d-%Y"):
+        try:
+            return dt.datetime.strptime(raw, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def to_float(raw):
+    if raw is None:
+        return None
+    s = str(raw).strip().replace("$", "").replace(",", "")
+    if s in ("", "-", "--"):
+        return None
+    neg = s.startswith("(") and s.endswith(")")
+    s = s.strip("()")
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    return -v if neg else v
+
+
+def pick(header, candidates):
+    lower = {h.lower().strip(): h for h in header}
+    for c in candidates:
+        if c.lower() in lower:
+            return lower[c.lower()]
+    return None
+
+
+def rows_from_csv(path):
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        sample = f.read(4096)
+        f.seek(0)
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+        except csv.Error:
+            dialect = csv.excel
+        reader = csv.DictReader(f, dialect=dialect)
+        header = reader.fieldnames or []
+        date_col = pick(header, ["transaction date", "posting date", "posted date", "post date", "date", "trans date"])
+        amt_col = pick(header, ["amount", "amount (usd)", "amt"])
+        debit_col = pick(header, ["debit", "withdrawal", "withdrawals"])
+        credit_col = pick(header, ["credit", "deposit", "deposits"])
+        desc_col = pick(header, ["description", "memo", "payee", "name", "details"])
+        class_col = pick(header, ["classification"])
+        out = []
+        for row in reader:
+            date = parse_date(row.get(date_col, "")) if date_col else None
+            desc = (row.get(desc_col, "") if desc_col else "").strip()
+            classification = (row.get(class_col, "") if class_col else "").strip()
+            # signed=True means the sign is already correct and --flip must not
+            # touch it (the debit/credit split is unambiguous). signed=False is a
+            # single amount column whose convention varies by institution.
+            if amt_col:
+                amount, signed = to_float(row.get(amt_col)), False
+            else:
+                debit = to_float(row.get(debit_col)) if debit_col else None
+                credit = to_float(row.get(credit_col)) if credit_col else None
+                amount, signed = None, True
+                if debit is not None:
+                    amount = -abs(debit)
+                elif credit is not None:
+                    amount = abs(credit)
+            if date and amount is not None:
+                out.append((date, amount, desc, signed, classification))
+        return out
+
+
+def rows_from_ofx(path):
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        text = f.read()
+    out = []
+    for block in re.findall(r"<STMTTRN>(.*?)</STMTTRN>", text, re.DOTALL | re.IGNORECASE):
+
+        def tag(name):
+            m = re.search(rf"<{name}>([^<\r\n]+)", block, re.IGNORECASE)
+            return m.group(1).strip() if m else ""
+
+        raw_date = tag("DTPOSTED")[:8]
+        date = None
+        if len(raw_date) == 8 and raw_date.isdigit():
+            date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}"
+        amount = to_float(tag("TRNAMT"))
+        desc = tag("NAME") or tag("MEMO")
+        if date and amount is not None:
+            out.append((date, amount, desc, False, ""))
+    return out
+
+
+def apply_classification(classification, category, transfer, r):
+    """Trust the institution's own Classification column over the description
+    guess: its transfer-like values become transfers (excluded from spend), its
+    income-like values become the income category. Empty or unlisted leaves the
+    description-based guess in place."""
+    cmap = r.get("classificationMap", {})
+    if classification and classification in cmap.get("transfer", []):
+        return "transfer", True
+    if classification and classification in cmap.get("income", []):
+        return "income", False
+    return category, transfer
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("file")
+    ap.add_argument("--account", default=None)
+    ap.add_argument("--flip", action="store_true",
+                    help="negate single-amount-column exports where purchases are positive; "
+                         "ignored for debit/credit two-column files, which are already signed")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--since", default=None, metavar="YYYY-MM-DD",
+                    help="skip rows dated before this (bound the import window)")
+    args = ap.parse_args()
+
+    if not os.path.exists(args.file):
+        sys.exit(f"File not found: {args.file}")
+
+    r = F.rules()
+    accounts = {a["id"]: a for a in F.load("accounts.json")}
+
+    account_id = args.account or F.detect_account(os.path.basename(args.file), r)
+    if not account_id:
+        sys.exit("Could not detect account from filename. Pass --account acct-id.\n"
+                 "Known: " + ", ".join(sorted(accounts)))
+    if account_id not in accounts:
+        sys.exit(f"Unknown account {account_id}. Known: " + ", ".join(sorted(accounts)))
+
+    if accounts[account_id].get("businessSpend") or accounts[account_id].get("role") == "business":
+        sys.exit(
+            f"{account_id} carries business spend. Record RP card purchases in stack-data "
+            "with scripts/sd-add-financial; stack-finance does not write the business tax ledger. "
+            "(Known gap: sd-add-financial does not set `business` yet, so sd-fin-deductible will not "
+            "list those rows; see docs/FINANCE.md, Business spend and taxes.)"
+        )
+
+    ext = os.path.splitext(args.file)[1].lower()
+    raw = rows_from_ofx(args.file) if ext in (".ofx", ".qfx") else rows_from_csv(args.file)
+    if args.since:
+        raw = [row for row in raw if row[0] >= args.since]
+    if not raw:
+        sys.exit("No rows parsed. Check the file format or column headers.")
+
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    source = os.path.basename(args.file)
+
+    existing = F.load("transactions.json")
+    seen = {t["hash"] for t in existing}
+    charges, claimed = F.charge_index(existing), {}
+
+    # A CSV row carries no transaction id, so identity has to come from position
+    # in the file. Count how many rows of this file share each content
+    # fingerprint and hand the Nth one the Nth identity in finlib's shared
+    # sequence. Two $4.50 coffees at one shop on one day both survive; the same
+    # file re-imported finds both identities already on file and skips both. A
+    # bare `hash in seen` test collapsed the pair into one and under-reported
+    # spend, which is the same bug the Plaid lane carried.
+    occurrences = {}
+
+    added, skipped, cross = [], 0, 0
+    for date, amount, desc, signed, classification in raw:
+        if args.flip and not signed:
+            amount = -amount
+        base = F.txn_hash(account_id, date, amount, desc)
+        h, used = F.free_occurrence_hash(base, occurrences.get(base, 0) + 1, seen)
+        occurrences[base] = used
+        if h in seen:
+            skipped += 1
+            continue
+        if F.covered_by_other_feed(charges, claimed, account_id, date, amount, source):
+            cross += 1
+            continue
+        seen.add(h)
+        category, transfer = F.categorize(desc, amount, r)
+        category, transfer = apply_classification(classification, category, transfer, r)
+        # Money flowing into a shared/joint funding account is a contribution, not
+        # your income, so it is a transfer (excluded from both income and spend).
+        if amount > 0 and accounts[account_id].get("role") == "shared":
+            category, transfer = "transfer", True
+        shared = False if transfer else F.shared_flag(
+            desc, accounts[account_id].get("sharedSpend", False), r)
+        rec = {
+            "id": "t-" + h[:12],
+            "accountId": account_id,
+            "date": date,
+            "amount": round(amount, 2),
+            "description": desc,
+            "merchant": None,
+            "category": category,
+            "subcategory": None,
+            "transfer": transfer,
+            "source": source,
+            "hash": h,
+            "imported": now,
+        }
+        if shared:
+            rec["shared"] = True
+        added.append(rec)
+
+    print(f"Account: {account_id} ({accounts[account_id]['name']})")
+    print(f"Parsed {len(raw)} rows, {len(added)} new, {skipped} duplicates skipped.")
+    if cross:
+        print(f"{cross} already carried by another feed (same account, date, and amount).")
+    if added:
+        lo = min(t["date"] for t in added)
+        hi = max(t["date"] for t in added)
+        net = sum(t["amount"] for t in added if not t["transfer"])
+        print(f"Date range {lo} to {hi}. Net non-transfer flow ${net:,.2f}.")
+
+    if args.dry_run:
+        print("Dry run, nothing written.")
+        return
+
+    if added:
+        combined = existing + added
+        combined.sort(key=lambda t: (t["date"], t["accountId"]))
+        F.save("transactions.json", combined)
+        print(f"Wrote {len(added)} transactions to data/transactions.json.")
+    else:
+        print("Nothing to write.")
+
+
+if __name__ == "__main__":
+    main()
