@@ -1,0 +1,592 @@
+{
+  "current-complete": {
+    "reportingMonth": "2035-04",
+    "asOf": "2035-04-15",
+    "accounts": [
+      {
+        "id": "acct-northstar-checking",
+        "name": "Northstar Checking",
+        "institution": "Northstar Community Bank",
+        "kind": "asset",
+        "type": "checking",
+        "role": "personal",
+        "balance": 4200.0,
+        "asOf": "2035-04-15",
+        "includeInNetWorth": true,
+        "includeInSpending": true
+      },
+      {
+        "id": "acct-northstar-savings",
+        "name": "Northstar Savings",
+        "institution": "Northstar Community Bank",
+        "kind": "asset",
+        "type": "savings",
+        "role": "personal",
+        "balance": 10000.0,
+        "asOf": "2035-04-15",
+        "includeInNetWorth": true,
+        "includeInSpending": false
+      },
+      {
+        "id": "acct-pine-investment",
+        "name": "Pine Investment",
+        "institution": "Pine Cooperative",
+        "kind": "asset",
+        "type": "investment",
+        "role": "personal",
+        "balance": 2500.0,
+        "asOf": "2035-04-15",
+        "includeInNetWorth": true,
+        "includeInSpending": false
+      },
+      {
+        "id": "acct-juniper-card",
+        "name": "Juniper Card",
+        "institution": "Juniper Card Services",
+        "kind": "liability",
+        "type": "credit-card",
+        "role": "personal",
+        "balance": -480.0,
+        "asOf": "2035-04-15",
+        "minPayment": 35.0,
+        "dueDate": "2035-04-25",
+        "autopay": true,
+        "includeInNetWorth": true,
+        "includeInSpending": true
+      },
+      {
+        "id": "acct-hearth-checking",
+        "name": "Hearth Checking",
+        "institution": "Hearth Cooperative",
+        "kind": "asset",
+        "type": "checking",
+        "role": "shared",
+        "balance": 500.0,
+        "asOf": "2035-04-15",
+        "includeInNetWorth": true,
+        "includeInSpending": true,
+        "sharedSpend": true
+      }
+    ],
+    "transactions": [
+      {
+        "id": "t-current-income",
+        "accountId": "acct-northstar-checking",
+        "date": "2035-04-01",
+        "amount": 5000.0,
+        "description": "PINECONE STUDIO PAYROLL",
+        "merchant": "Pinecone Studio",
+        "category": "income",
+        "transfer": false,
+        "source": "fixture-current.csv",
+        "hash": "hash-current-income"
+      },
+      {
+        "id": "t-current-investment-buy",
+        "accountId": "acct-pine-investment",
+        "date": "2035-04-03",
+        "amount": -300.0,
+        "description": "PINE FUND PURCHASE",
+        "merchant": "Pine Cooperative",
+        "category": "investment",
+        "transfer": false,
+        "source": "fixture-current.csv",
+        "hash": "hash-current-investment-buy"
+      },
+      {
+        "id": "t-current-savings-deposit",
+        "accountId": "acct-northstar-savings",
+        "date": "2035-04-03",
+        "amount": 500.0,
+        "description": "PINECONE STUDIO SAVINGS DEPOSIT",
+        "merchant": "Pinecone Studio",
+        "category": "other",
+        "transfer": false,
+        "source": "fixture-current.csv",
+        "hash": "hash-current-savings-deposit"
+      },
+      {
+        "id": "t-current-savings-transfer",
+        "accountId": "acct-northstar-savings",
+        "date": "2035-04-03",
+        "amount": 200.0,
+        "description": "TRANSFER TO SAVINGS",
+        "merchant": "Northstar Community Bank",
+        "category": "transfer",
+        "transfer": true,
+        "source": "fixture-current.csv",
+        "hash": "hash-current-savings-transfer"
+      },
+      {
+        "id": "t-current-savings-withdrawal",
+        "accountId": "acct-northstar-savings",
+        "date": "2035-04-04",
+        "amount": -50.0,
+        "description": "SAVINGS ACCOUNT PURCHASE",
+        "merchant": "Synthetic Merchant",
+        "category": "shopping",
+        "transfer": false,
+        "source": "fixture-current.csv",
+        "hash": "hash-current-savings-withdrawal"
+      },
+      {
+        "id": "t-current-investment-dividend",
+        "accountId": "acct-pine-investment",
+        "date": "2035-04-04",
+        "amount": 25.0,
+        "description": "PINE FUND DIVIDEND",
+        "merchant": "Pine Cooperative",
+        "category": "income",
+        "transfer": false,
+        "source": "fixture-current.csv",
+        "hash": "hash-current-investment-dividend"
+      },
+      {
+        "id": "t-current-dining",
+        "accountId": "acct-juniper-card",
+        "date": "2035-04-05",
+        "amount": -120.0,
+        "description": "CEDAR TABLE",
+        "merchant": "Cedar Table",
+        "category": "dining",
+        "transfer": false,
+        "source": "fixture-current.csv",
+        "hash": "hash-current-dining"
+      },
+      {
+        "id": "t-current-grocery",
+        "accountId": "acct-juniper-card",
+        "date": "2035-04-08",
+        "amount": -80.0,
+        "description": "BLUE FINCH MARKET",
+        "merchant": "Blue Finch Market",
+        "category": "groceries",
+        "transfer": false,
+        "shared": true,
+        "source": "fixture-current.csv",
+        "hash": "hash-current-grocery"
+      },
+      {
+        "id": "t-current-refund",
+        "accountId": "acct-juniper-card",
+        "date": "2035-04-12",
+        "amount": 20.0,
+        "description": "BLUE FINCH MARKET RETURN",
+        "merchant": "Blue Finch Market",
+        "category": "groceries",
+        "transfer": false,
+        "shared": true,
+        "source": "fixture-current.csv",
+        "hash": "hash-current-refund"
+      },
+      {
+        "id": "t-current-card-payment",
+        "accountId": "acct-juniper-card",
+        "date": "2035-04-14",
+        "amount": 300.0,
+        "description": "NORTHSTAR CARD PAYMENT",
+        "merchant": null,
+        "category": null,
+        "transfer": true,
+        "source": "fixture-current.csv",
+        "hash": "hash-current-card-payment"
+      }
+    ],
+    "budget": {
+      "currency": "USD",
+      "monthlyTakeHomeIncome": 5000.0,
+      "payCadence": "semimonthly",
+      "paycheckTakeHome": 2500.0,
+      "nextPayday": "2035-04-16",
+      "incomeAllocations": [
+        { "accountId": "acct-northstar-checking", "amount": 1700.0 },
+        { "accountId": "acct-northstar-savings", "amount": 800.0 }
+      ],
+      "monthlySavingsTarget": 800.0,
+      "fixedCosts": [
+        { "id": "cost-harbor-rent", "name": "Harbor Rent", "amount": 1500.0, "cadence": "monthly" }
+      ],
+      "categoryBudgets": {
+        "dining": 300.0,
+        "groceries": 450.0,
+        "shopping": 200.0
+      },
+      "goals": [
+        {
+          "id": "goal-monthly-guardrail",
+          "name": "Keep the monthly plan",
+          "type": "cashflow-guardrail",
+          "basis": "take-home-minus-savings"
+        },
+        {
+          "id": "goal-card-cover",
+          "name": "Cover every card",
+          "type": "pay-in-full",
+          "accountIds": ["acct-juniper-card"],
+          "coverFromAccountIds": ["acct-northstar-checking", "acct-northstar-savings"]
+        },
+        {
+          "id": "goal-reserve",
+          "name": "Build the reserve",
+          "type": "savings",
+          "accountIds": ["acct-northstar-savings"],
+          "targetAmount": 15000.0
+        }
+      ],
+      "settings": {}
+    },
+    "financials": []
+  },
+  "stale-accounts-or-feed": {
+    "reportingMonth": "2035-04",
+    "asOf": "2035-04-15",
+    "accounts": [
+      {
+        "id": "acct-elm-checking",
+        "name": "Elm Checking",
+        "institution": "Elm Street Credit Union",
+        "kind": "asset",
+        "type": "checking",
+        "role": "personal",
+        "balance": 2300.0,
+        "asOf": "2035-03-01",
+        "includeInNetWorth": true,
+        "includeInSpending": true
+      },
+      {
+        "id": "acct-copper-card",
+        "name": "Copper Card",
+        "institution": "Copper Card Company",
+        "kind": "liability",
+        "type": "credit-card",
+        "role": "personal",
+        "balance": -225.0,
+        "asOf": "2035-03-01",
+        "dueDate": null,
+        "autopay": false,
+        "includeInNetWorth": true,
+        "includeInSpending": true
+      }
+    ],
+    "transactions": [
+      {
+        "id": "t-stale-supply",
+        "accountId": "acct-copper-card",
+        "date": "2035-04-01",
+        "amount": -45.0,
+        "description": "LANTERN SUPPLY",
+        "merchant": "Lantern Supply",
+        "category": "shopping",
+        "transfer": false,
+        "source": "fixture-stale.csv",
+        "hash": "hash-stale-supply"
+      }
+    ],
+    "budget": {
+      "currency": "USD",
+      "monthlyTakeHomeIncome": 4200.0,
+      "monthlySavingsTarget": 500.0,
+      "fixedCosts": [
+        { "id": "cost-stone-rent", "name": "Stone Rent", "amount": 1300.0, "cadence": "monthly" }
+      ],
+      "categoryBudgets": { "shopping": 250.0 },
+      "goals": [],
+      "settings": {}
+    },
+    "financials": []
+  },
+  "empty-reporting-month": {
+    "reportingMonth": "2035-05",
+    "asOf": "2035-04-15",
+    "accounts": [
+      {
+        "id": "acct-willow-checking",
+        "name": "Willow Checking",
+        "institution": "Willow Mutual",
+        "kind": "asset",
+        "type": "checking",
+        "role": "personal",
+        "balance": 3100.0,
+        "asOf": "2035-04-15",
+        "includeInNetWorth": true,
+        "includeInSpending": true
+      }
+    ],
+    "transactions": [
+      {
+        "id": "t-empty-prior",
+        "accountId": "acct-willow-checking",
+        "date": "2035-04-14",
+        "amount": -18.0,
+        "description": "ORCHID CAFE",
+        "merchant": "Orchid Cafe",
+        "category": "dining",
+        "transfer": false,
+        "source": "fixture-empty.csv",
+        "hash": "hash-empty-prior"
+      }
+    ],
+    "budget": {
+      "currency": "USD",
+      "monthlyTakeHomeIncome": 4600.0,
+      "monthlySavingsTarget": 600.0,
+      "fixedCosts": [
+        { "id": "cost-maple-rent", "name": "Maple Rent", "amount": 1400.0, "cadence": "monthly" }
+      ],
+      "categoryBudgets": { "dining": 250.0 },
+      "goals": [],
+      "settings": {}
+    },
+    "financials": []
+  },
+  "scheduled-income-cliff": {
+    "reportingMonth": "2035-05",
+    "asOf": "2035-04-15",
+    "accounts": [
+      {
+        "id": "acct-river-checking",
+        "name": "River Checking",
+        "institution": "Riverbend Bank",
+        "kind": "asset",
+        "type": "checking",
+        "role": "personal",
+        "balance": 5000.0,
+        "asOf": "2035-04-15",
+        "includeInNetWorth": true,
+        "includeInSpending": true
+      },
+      {
+        "id": "acct-river-savings",
+        "name": "River Savings",
+        "institution": "Riverbend Bank",
+        "kind": "asset",
+        "type": "savings",
+        "role": "personal",
+        "balance": 7000.0,
+        "asOf": "2035-04-15",
+        "includeInNetWorth": true,
+        "includeInSpending": false
+      }
+    ],
+    "transactions": [
+      {
+        "id": "t-cliff-january",
+        "accountId": "acct-river-checking",
+        "date": "2035-01-10",
+        "amount": -900.0,
+        "description": "NORTH WIND GENERAL",
+        "merchant": "North Wind General",
+        "category": "shopping",
+        "transfer": false,
+        "source": "fixture-cliff.csv",
+        "hash": "hash-cliff-january"
+      },
+      {
+        "id": "t-cliff-february",
+        "accountId": "acct-river-checking",
+        "date": "2035-02-10",
+        "amount": -1100.0,
+        "description": "NORTH WIND GENERAL",
+        "merchant": "North Wind General",
+        "category": "shopping",
+        "transfer": false,
+        "source": "fixture-cliff.csv",
+        "hash": "hash-cliff-february"
+      },
+      {
+        "id": "t-cliff-march",
+        "accountId": "acct-river-checking",
+        "date": "2035-03-10",
+        "amount": -1000.0,
+        "description": "NORTH WIND GENERAL",
+        "merchant": "North Wind General",
+        "category": "shopping",
+        "transfer": false,
+        "source": "fixture-cliff.csv",
+        "hash": "hash-cliff-march"
+      },
+      {
+        "id": "t-cliff-freshness",
+        "accountId": "acct-river-checking",
+        "date": "2035-04-14",
+        "amount": -12.0,
+        "description": "MEADOW POST",
+        "merchant": "Meadow Post",
+        "category": "shopping",
+        "transfer": false,
+        "source": "fixture-cliff.csv",
+        "hash": "hash-cliff-freshness"
+      }
+    ],
+    "budget": {
+      "currency": "USD",
+      "monthlyTakeHomeIncome": 5200.0,
+      "payCadence": "semimonthly",
+      "paycheckTakeHome": 2600.0,
+      "monthlySavingsTarget": 700.0,
+      "incomeSchedule": [
+        {
+          "effective": "2035-05-01",
+          "paycheckTakeHome": null,
+          "monthlyTakeHomeIncome": null,
+          "note": "Synthetic engagement ends"
+        }
+      ],
+      "fixedCosts": [
+        { "id": "cost-river-rent", "name": "River Rent", "amount": 1500.0, "cadence": "monthly" }
+      ],
+      "categoryBudgets": { "shopping": 300.0 },
+      "goals": [],
+      "settings": {}
+    },
+    "financials": []
+  },
+  "shared-spending-and-refunds": {
+    "reportingMonth": "2035-04",
+    "asOf": "2035-04-15",
+    "accounts": [
+      {
+        "id": "acct-spruce-checking",
+        "name": "Spruce Checking",
+        "institution": "Spruce Financial Cooperative",
+        "kind": "asset",
+        "type": "checking",
+        "role": "personal",
+        "balance": 3500.0,
+        "asOf": "2035-04-15",
+        "includeInNetWorth": true,
+        "includeInSpending": true
+      },
+      {
+        "id": "acct-aster-card",
+        "name": "Aster Card",
+        "institution": "Aster Card Network",
+        "kind": "liability",
+        "type": "credit-card",
+        "role": "personal",
+        "balance": -160.0,
+        "asOf": "2035-04-15",
+        "dueDate": "2035-05-05",
+        "autopay": true,
+        "includeInNetWorth": true,
+        "includeInSpending": true
+      }
+    ],
+    "transactions": [
+      {
+        "id": "t-shared-market",
+        "accountId": "acct-aster-card",
+        "date": "2035-04-06",
+        "amount": -100.0,
+        "description": "BLUE HERON MARKET",
+        "merchant": "Blue Heron Market",
+        "category": "groceries",
+        "transfer": false,
+        "shared": true,
+        "source": "fixture-shared.csv",
+        "hash": "hash-shared-market"
+      },
+      {
+        "id": "t-shared-refund",
+        "accountId": "acct-aster-card",
+        "date": "2035-04-09",
+        "amount": 40.0,
+        "description": "BLUE HERON MARKET RETURN",
+        "merchant": "Blue Heron Market",
+        "category": "groceries",
+        "transfer": false,
+        "shared": true,
+        "source": "fixture-shared.csv",
+        "hash": "hash-shared-refund"
+      },
+      {
+        "id": "t-personal-books",
+        "accountId": "acct-aster-card",
+        "date": "2035-04-11",
+        "amount": -30.0,
+        "description": "MOONRISE BOOKS",
+        "merchant": "Moonrise Books",
+        "category": "shopping",
+        "transfer": false,
+        "source": "fixture-shared.csv",
+        "hash": "hash-personal-books"
+      }
+    ],
+    "budget": {
+      "currency": "USD",
+      "monthlyTakeHomeIncome": 4800.0,
+      "monthlySavingsTarget": 600.0,
+      "fixedCosts": [
+        { "id": "cost-spruce-rent", "name": "Spruce Rent", "amount": 1400.0, "cadence": "monthly" }
+      ],
+      "categoryBudgets": { "groceries": 400.0, "shopping": 150.0 },
+      "goals": [],
+      "settings": {}
+    },
+    "financials": []
+  },
+  "transfers-and-duplicate-imports": {
+    "reportingMonth": "2035-04",
+    "asOf": "2035-04-15",
+    "accounts": [
+      {
+        "id": "acct-linden-checking",
+        "name": "Linden Checking",
+        "institution": "Linden Mutual Bank",
+        "kind": "asset",
+        "type": "checking",
+        "role": "personal",
+        "balance": 2800.0,
+        "asOf": "2035-04-15",
+        "includeInNetWorth": true,
+        "includeInSpending": true
+      }
+    ],
+    "transactions": [],
+    "budget": {
+      "currency": "USD",
+      "monthlyTakeHomeIncome": 4300.0,
+      "monthlySavingsTarget": 500.0,
+      "fixedCosts": [
+        { "id": "cost-linden-rent", "name": "Linden Rent", "amount": 1300.0, "cadence": "monthly" }
+      ],
+      "categoryBudgets": { "shopping": 200.0 },
+      "goals": [],
+      "settings": {}
+    },
+    "financials": [],
+    "financeRules": {
+      "sharedRules": [],
+      "categoryRules": [
+        { "match": ["moonrise books"], "category": "shopping" }
+      ],
+      "transferRules": [],
+      "incomeRules": [],
+      "classificationMap": {
+        "transfer": ["Card Payment"],
+        "income": []
+      },
+      "accountKeywords": {}
+    },
+    "importRows": [
+      {
+        "Transaction Date": "2035-04-10",
+        "Description": "MOONRISE BOOKS",
+        "Amount": "-27.35",
+        "Classification": "Purchase"
+      },
+      {
+        "Transaction Date": "2035-04-10",
+        "Description": "MOONRISE BOOKS",
+        "Amount": "-27.35",
+        "Classification": "Purchase"
+      },
+      {
+        "Transaction Date": "2035-04-11",
+        "Description": "JUNIPER CARD SETTLEMENT",
+        "Amount": "-300.00",
+        "Classification": "Card Payment"
+      }
+    ]
+  }
+}

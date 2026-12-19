@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Run hypothetical finance scenarios against finance-view-v1.
+
+The script is read-only. It keeps scenario math in this repo while callers
+remain presentation-only Tier 2 views. A JSON request is read from stdin and a
+finance-scenario-v1 response is written to stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+REPORTER = ROOT / "scripts" / "sd-fin-report"
+SCENARIO_TYPES = {
+    "monthly-savings",
+    "recurring-expense-reduction",
+    "emergency-fund-runway",
+    "debt-payment-change",
+    "savings-rate-change",
+    "investment-contribution-change",
+}
+
+
+class ScenarioError(ValueError):
+    """A safe, user-facing scenario validation error."""
+
+
+def cents(value: float | int | None) -> float | None:
+    return None if value is None else round(float(value) + 1e-10, 2)
+
+
+def finite_number(inputs: dict, name: str, *, minimum=None, maximum=None) -> float:
+    value = inputs.get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ScenarioError(f"{name} must be a number")
+    value = float(value)
+    if not math.isfinite(value):
+        raise ScenarioError(f"{name} must be finite")
+    if minimum is not None and value < minimum:
+        raise ScenarioError(f"{name} must be at least {minimum}")
+    if maximum is not None and value > maximum:
+        raise ScenarioError(f"{name} must be at most {maximum}")
+    return value
+
+
+def baseline_savings(view: dict) -> float:
+    plan = view["monthlyPlan"]
+    if not plan.get("incomeKnown"):
+        raise ScenarioError(
+            "A stated monthly income is required for this scenario; the current "
+            "reporting period is in observed-net mode."
+        )
+    return float(plan.get("savingsTarget") or 0)
+
+
+def calculate(view: dict, request: dict) -> dict:
+    if view.get("schemaVersion") != "finance-view-v1":
+        raise ScenarioError("scenario input must use finance-view-v1")
+    if not isinstance(request, dict):
+        raise ScenarioError("scenario request must be a JSON object")
+    scenario_type = request.get("type")
+    if scenario_type not in SCENARIO_TYPES:
+        raise ScenarioError("unknown scenario type")
+    inputs = request.get("inputs")
+    if not isinstance(inputs, dict):
+        raise ScenarioError("inputs must be a JSON object")
+
+    plan = view["monthlyPlan"]
+    worth = view["netWorth"]
+    runway = view["runway"]
+    facts = {}
+    assumptions = {}
+    results = {}
+    source_sections = ["monthlyPlan", "freshness"]
+
+    if scenario_type == "monthly-savings":
+        change = finite_number(inputs, "monthlyBudgetChange", minimum=-1_000_000, maximum=1_000_000)
+        baseline = baseline_savings(view)
+        adjusted = baseline - change
+        facts = {"baselineMonthlySavings": cents(baseline)}
+        assumptions = {"monthlyBudgetChange": cents(change)}
+        results = {
+            "adjustedMonthlySavings": cents(adjusted),
+            "monthlyDifference": cents(-change),
+            "annualizedDifference": cents(-change * 12),
+        }
+    elif scenario_type == "recurring-expense-reduction":
+        reduction = finite_number(inputs, "monthlyReduction", minimum=0, maximum=1_000_000)
+        baseline = baseline_savings(view)
+        facts = {"baselineMonthlySavings": cents(baseline)}
+        assumptions = {"monthlyReduction": cents(reduction)}
+        results = {
+            "adjustedMonthlySavings": cents(baseline + reduction),
+            "monthlySavingsGain": cents(reduction),
+            "annualSavingsGain": cents(reduction * 12),
+        }
+    elif scenario_type == "emergency-fund-runway":
+        fund_change = finite_number(inputs, "emergencyFundChange", minimum=-1_000_000, maximum=1_000_000)
+        expense_change = finite_number(inputs, "monthlyExpenseChange", minimum=-1_000_000, maximum=1_000_000)
+        liquid = float(runway.get("liquidCash") or 0)
+        burn_value = runway.get("postCliffMonthlyBurn")
+        if burn_value is None:
+            raise ScenarioError(
+                "A post-cliff monthly burn is required; add an income cliff to the governed budget first."
+            )
+        burn = float(burn_value)
+        adjusted_liquid = liquid + fund_change
+        adjusted_burn = burn + expense_change
+        months = adjusted_liquid / adjusted_burn if adjusted_liquid >= 0 and adjusted_burn > 0 else None
+        source_sections = ["runway", "netWorth", "freshness"]
+        facts = {
+            "liquidCash": cents(liquid),
+            "postCliffMonthlyBurn": cents(burn),
+            "baselineRunwayMonths": runway.get("months"),
+        }
+        assumptions = {
+            "emergencyFundChange": cents(fund_change),
+            "monthlyExpenseChange": cents(expense_change),
+        }
+        results = {
+            "adjustedLiquidCash": cents(adjusted_liquid),
+            "adjustedMonthlyBurn": cents(adjusted_burn),
+            "adjustedRunwayMonths": None if months is None else round(months, 1),
+        }
+    elif scenario_type == "debt-payment-change":
+        change = finite_number(inputs, "monthlyPaymentChange", minimum=-1_000_000, maximum=1_000_000)
+        baseline = baseline_savings(view)
+        facts = {
+            "baselineMonthlySavings": cents(baseline),
+            "currentCreditLiabilities": cents(worth.get("creditLiabilities") or 0),
+        }
+        assumptions = {"monthlyPaymentChange": cents(change)}
+        results = {
+            "adjustedMonthlySavings": cents(baseline - change),
+            "monthlyCashFlowChange": cents(-change),
+            "annualCashFlowChange": cents(-change * 12),
+        }
+        source_sections = ["monthlyPlan", "netWorth", "freshness"]
+    elif scenario_type == "savings-rate-change":
+        rate = finite_number(inputs, "targetRatePercent", minimum=0, maximum=100)
+        baseline = baseline_savings(view)
+        income = plan.get("statedIncome")
+        if income is None or income <= 0:
+            raise ScenarioError("A positive stated monthly income is required for a savings-rate scenario.")
+        target = float(income) * rate / 100
+        facts = {
+            "statedMonthlyIncome": cents(income),
+            "baselineMonthlySavings": cents(baseline),
+            "baselineSavingsRatePercent": round(baseline / float(income) * 100, 1),
+        }
+        assumptions = {"targetRatePercent": round(rate, 1)}
+        results = {
+            "targetMonthlySavings": cents(target),
+            "monthlyChange": cents(target - baseline),
+            "annualChange": cents((target - baseline) * 12),
+        }
+    else:
+        change = finite_number(inputs, "monthlyContributionChange", minimum=-1_000_000, maximum=1_000_000)
+        baseline = baseline_savings(view)
+        facts = {
+            "baselineMonthlyCashSavings": cents(baseline),
+            "currentInvestmentAssets": cents(worth.get("investmentAssets") or 0),
+        }
+        assumptions = {
+            "monthlyContributionChange": cents(change),
+            "treatment": "reallocation-within-current-savings-target",
+        }
+        results = {
+            "adjustedMonthlyCashSavings": cents(baseline - change),
+            "monthlyInvestmentContributionChange": cents(change),
+            "annualInvestmentContributionChange": cents(change * 12),
+            "totalMonthlySavingsTarget": cents(baseline),
+        }
+        source_sections = ["monthlyPlan", "netWorth", "freshness"]
+
+    return {
+        "schemaVersion": "finance-scenario-v1",
+        "scenarioType": scenario_type,
+        "reportingMonth": view["reportingMonth"],
+        "generatedAt": view["generatedAt"],
+        "source": {
+            "calculationAuthority": "stack-data",
+            "viewContract": "finance-view-v1",
+            "sourceSections": source_sections,
+        },
+        "freshness": {
+            "transactions": view["freshness"]["transactions"]["status"],
+            "accounts": view["freshness"]["accounts"]["status"],
+        },
+        "ledgerFacts": facts,
+        "scenarioAssumptions": assumptions,
+        "results": results,
+    }
+
+
+def load_view(args: argparse.Namespace) -> dict:
+    if args.view:
+        with open(args.view, encoding="utf-8") as handle:
+            return json.load(handle)
+    command = [str(REPORTER), "--month", args.month, "--json"]
+    if args.as_of:
+        command.extend(["--as-of", args.as_of])
+    completed = subprocess.run(
+        command,
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(completed.stdout)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--month", default=dt.date.today().strftime("%Y-%m"))
+    parser.add_argument("--view", help="read a finance-view-v1 file instead of invoking the reporter")
+    parser.add_argument("--as-of", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    try:
+        request = json.load(sys.stdin)
+        response = calculate(load_view(args), request)
+    except (OSError, json.JSONDecodeError, KeyError, subprocess.CalledProcessError, ScenarioError) as exc:
+        print(f"scenario error: {exc}", file=sys.stderr)
+        return 2
+    json.dump(response, sys.stdout, indent=2, ensure_ascii=False)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

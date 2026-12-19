@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "accounts.schema.json",
+  "title": "Accounts",
+  "description": "Personal account registry: checking, savings, credit cards, loans, investments, and sidelined holdings. Balances are signed (liabilities negative). Feeds the personal finance tracker.",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "required": ["id", "name", "kind", "type", "role", "balance", "asOf"],
+    "allOf": [
+      {
+        "if": {
+          "properties": { "spendingDirective": { "const": "redirect" } },
+          "required": ["spendingDirective"]
+        },
+        "then": { "required": ["spendingDirectiveSince"] }
+      }
+    ],
+    "properties": {
+      "id": { "type": "string", "pattern": "^acct-[a-z0-9-]+$" },
+      "name": { "type": "string" },
+      "institution": { "type": ["string", "null"] },
+      "kind": { "enum": ["asset", "liability"] },
+      "type": { "enum": ["checking", "savings", "credit-card", "loan", "investment", "external"] },
+      "role": { "enum": ["personal", "shared", "sidelined", "business"] },
+      "last4": { "type": ["string", "null"] },
+      "balance": { "type": "number", "description": "USD. Assets positive, liabilities negative." },
+      "asOf": { "type": "string", "format": "date" },
+      "creditLimit": { "type": ["number", "null"] },
+      "apr": { "type": ["number", "null"] },
+      "minPayment": { "type": ["number", "null"] },
+      "dueDate": { "type": ["string", "null"], "format": "date" },
+      "statementBalance": { "type": ["number", "null"], "maximum": 0, "description": "Signed balance on the latest credit-card statement. Zero or negative, matching liability sign conventions." },
+      "statementClosingDate": { "type": ["string", "null"], "format": "date" },
+      "statementDueDate": { "type": ["string", "null"], "format": "date" },
+      "statementPaymentStatus": { "enum": ["paid", "scheduled", "unpaid", "unknown"] },
+      "statementStatusAsOf": { "type": ["string", "null"], "format": "date" },
+      "lastPaymentAmount": { "type": ["number", "null"], "minimum": 0 },
+      "lastPaymentDate": { "type": ["string", "null"], "format": "date" },
+      "statementDay": { "type": ["integer", "null"] },
+      "autopay": { "type": ["boolean", "null"] },
+      "includeInNetWorth": { "type": "boolean", "default": true },
+      "includeInSpending": { "type": "boolean", "default": true },
+      "status": { "enum": ["active", "retired"], "default": "active", "description": "Retired accounts remain in the registry for historical transaction references but are excluded from current reporting." },
+      "balanceFreshness": { "enum": ["tracked", "stable-until-changed"], "default": "tracked", "description": "Stable-until-changed balances remain visible without age-based refresh prompts until you explicitly update them." },
+      "spendingDirective": { "enum": ["normal", "redirect"], "default": "normal", "description": "Redirect marks an active account that should no longer receive new spending." },
+      "spendingDirectiveSince": { "type": ["string", "null"], "format": "date", "description": "First date on which spendingDirective applies." },
+      "businessSpend": { "type": "boolean", "default": false, "description": "Card used for business purchases tracked for tax in stack-data's financials.json (the business ledger), even if paid from personal cash and counted in personal net worth." },
+      "sharedSpend": { "type": "boolean", "default": false, "description": "Every non-transfer transaction on this account defaults to household/shared (counted 50/50 against the personal guardrail) unless a sharedRule in finance-rules.json overrides it. Set on the household card." },
+      "note": { "type": "string", "default": "" }
+    }
+  }
+}

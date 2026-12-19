@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Ledger — Private finance dashboard</title>
+  <meta name="description" content="A private, local view of the governed finance model.">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to dashboard</a>
+  <header class="site-header">
+    <div class="brand-lockup">
+      <span class="brand-mark" aria-hidden="true">L</span>
+      <div>
+        <p class="eyebrow">Private ledger</p>
+        <p class="brand-name">Finance, without a cloud.</p>
+      </div>
+    </div>
+    <div class="privacy-mark" title="This server only listens on your computer.">
+      <span class="privacy-dot" aria-hidden="true"></span>
+      Local only
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="hero" aria-labelledby="page-title">
+      <div>
+        <p class="eyebrow">Your financial position</p>
+        <h1 id="page-title">This month, in one place.</h1>
+        <p class="hero-copy">Ledger facts come from the finance scripts. This screen sorts and presents them. It does not recalculate them.</p>
+      </div>
+      <div class="period-control">
+        <label for="reporting-month">Reporting period</label>
+        <input id="reporting-month" type="month" autocomplete="off">
+        <button id="load-month" class="button button-secondary" type="button">Load period</button>
+      </div>
+    </section>
+
+    <section id="status-strip" class="status-strip" aria-live="polite">
+      <div>
+        <span class="status-label">Reporting</span>
+        <strong id="reporting-label">Loading…</strong>
+      </div>
+      <div>
+        <span class="status-label">Account balances</span>
+        <strong id="accounts-as-of">Loading…</strong>
+      </div>
+      <div>
+        <span class="status-label">Transactions through</span>
+        <strong id="transactions-as-of">Loading…</strong>
+      </div>
+      <div>
+        <span class="status-label">Generated</span>
+        <strong id="generated-at">Loading…</strong>
+      </div>
+    </section>
+
+    <nav class="view-tabs" aria-label="Finance views">
+      <button class="view-tab is-active" type="button" data-view="overview" aria-selected="true">Overview</button>
+      <button class="view-tab" type="button" data-view="budget" aria-selected="false">Budget</button>
+      <button class="view-tab" type="button" data-view="transactions" aria-selected="false">Transactions</button>
+      <button class="view-tab" type="button" data-view="scenarios" aria-selected="false">Scenarios</button>
+      <button class="view-tab" type="button" data-view="ask" aria-selected="false">Ask</button>
+    </nav>
+
+    <div id="loading-state" class="state-panel" role="status">
+      <span class="loading-line"></span>
+      <span class="loading-line short"></span>
+      <p>Reading the governed finance view…</p>
+    </div>
+
+    <section id="error-state" class="state-panel state-panel-error" hidden role="alert">
+      <p class="eyebrow">Finance view unavailable</p>
+      <h2 id="error-title">The local data contract could not be read.</h2>
+      <p id="error-message">Check the terminal for the failed governed command.</p>
+      <button id="retry-load" class="button" type="button">Try again</button>
+    </section>
+
+    <div id="dashboard" hidden>
+      <section id="freshness-banner" class="notice" hidden aria-live="polite"></section>
+
+      <section class="view-panel" data-panel="overview">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Position</p>
+            <h2>What is true right now</h2>
+          </div>
+          <p id="plan-status" class="status-chip"></p>
+        </div>
+        <div id="headline-metrics" class="metric-grid"></div>
+        <section class="pacing-section" aria-labelledby="pacing-title">
+          <div class="section-heading compact">
+            <div>
+              <p class="eyebrow">Pace</p>
+              <h3 id="pacing-title">What is spendable today</h3>
+            </div>
+            <p id="pacing-chip" class="status-chip"></p>
+          </div>
+          <div id="pacing-metrics" class="metric-grid metric-grid-compact"></div>
+          <p id="pacing-note" class="section-note"></p>
+        </section>
+        <section id="cash-position-section" class="cash-position-section" aria-labelledby="cash-position-title" hidden>
+          <div class="section-heading compact">
+            <div>
+              <p class="eyebrow">Committed</p>
+              <h3 id="cash-position-title">What is already promised</h3>
+            </div>
+            <p id="cash-position-note" class="section-note"></p>
+          </div>
+          <div id="cash-position-metrics" class="metric-grid metric-grid-compact"></div>
+          <div id="obligation-list" class="obligation-list"></div>
+        </section>
+        <div class="overview-grid">
+          <section class="ledger-panel">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">Monthly plan</p>
+                <h3>Budget against actual</h3>
+              </div>
+            </div>
+            <div id="monthly-plan" class="plan-list"></div>
+          </section>
+          <section class="ledger-panel">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">Attention</p>
+                <h3>Alerts and freshness</h3>
+              </div>
+              <p id="alerts-chip" class="status-chip"></p>
+            </div>
+            <div id="alerts-list" class="alert-list"></div>
+          </section>
+        </div>
+        <section class="goals-section">
+          <div class="section-heading compact">
+            <div>
+              <p class="eyebrow">Goals and runway</p>
+              <h2>What the savings are doing</h2>
+            </div>
+            <p class="section-note">Goals and runway are calculated by the finance scripts. This screen only presents them.</p>
+          </div>
+          <div id="runway-metrics" class="metric-grid metric-grid-compact"></div>
+          <div id="goal-list" class="goal-list"></div>
+        </section>
+
+        <section class="accounts-section">
+          <div class="section-heading compact">
+            <div>
+              <p class="eyebrow">Accounts</p>
+              <h2>Spending, net worth, and excluded holdings</h2>
+            </div>
+          </div>
+          <div id="account-groups" class="account-groups"></div>
+        </section>
+      </section>
+
+      <section class="view-panel" data-panel="budget" hidden>
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Monthly budget</p>
+            <h2>Every category, including the quiet ones</h2>
+          </div>
+          <p class="section-note">Actual is your governed personal share after transfers, refunds, and household weighting.</p>
+        </div>
+        <div id="budget-summary" class="metric-grid metric-grid-compact"></div>
+        <div id="category-list" class="category-list"></div>
+      </section>
+
+      <section class="view-panel" data-panel="transactions" hidden>
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Ledger</p>
+            <h2>Search the reporting period</h2>
+          </div>
+          <div class="ledger-heading-actions">
+            <p id="transaction-count" class="section-note"></p>
+            <button id="export-transactions" class="button button-secondary button-small" type="button" disabled>Export transactions (.csv)</button>
+          </div>
+        </div>
+        <div class="filter-bar">
+          <label class="search-field">
+            <span>Search</span>
+            <input id="transaction-search" type="search" placeholder="Merchant, description, account…" autocomplete="off">
+          </label>
+          <label>
+            <span>Category</span>
+            <select id="category-filter"><option value="">All categories</option></select>
+          </label>
+          <label>
+            <span>Kind</span>
+            <select id="kind-filter">
+              <option value="">All kinds</option>
+              <option value="spend">Spend</option>
+              <option value="refund">Refund</option>
+              <option value="income">Income</option>
+              <option value="transfer">Transfer</option>
+            </select>
+          </label>
+          <label>
+            <span>Account</span>
+            <select id="account-filter"><option value="">All accounts</option></select>
+          </label>
+          <label>
+            <span>Shared</span>
+            <select id="shared-filter">
+              <option value="">All transactions</option>
+              <option value="shared">Shared only</option>
+              <option value="unshared">Not shared</option>
+            </select>
+          </label>
+        </div>
+        <section class="shared-bar" aria-labelledby="shared-bar-title">
+          <div>
+            <p class="eyebrow" id="shared-bar-title">Shared costs</p>
+            <p id="shared-summary" class="section-note"></p>
+          </div>
+          <button id="export-shared" class="button button-secondary" type="button" disabled>Export shared costs (.csv)</button>
+        </section>
+        <div id="transactions-empty" class="state-panel compact" hidden>
+          <h3>No transactions match.</h3>
+          <p>Change the filters or load a reporting period with ledger activity.</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr id="transaction-headers">
+                <th class="shared-cell">Shared</th>
+                <th aria-sort="descending"><button class="sort-button" type="button" data-sort="date">Date</button></th>
+                <th><button class="sort-button" type="button" data-sort="merchant">Merchant</button></th>
+                <th><button class="sort-button" type="button" data-sort="category">Category</button></th>
+                <th><button class="sort-button" type="button" data-sort="account">Account</button></th>
+                <th><button class="sort-button" type="button" data-sort="kind">Kind</button></th>
+                <th class="amount-cell"><button class="sort-button" type="button" data-sort="amount">Your amount</button></th>
+              </tr>
+            </thead>
+            <tbody id="transaction-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="view-panel" data-panel="scenarios" hidden>
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Hypothetical only</p>
+            <h2>Change an assumption, not the ledger</h2>
+          </div>
+          <p class="section-note">Every result is calculated by the finance scripts and leaves canonical files untouched.</p>
+        </div>
+        <div class="scenario-layout">
+          <div id="scenario-picker" class="scenario-picker" role="list"></div>
+          <section class="ledger-panel scenario-workbench">
+            <p class="eyebrow">Scenario inputs</p>
+            <h3 id="scenario-title">Monthly savings</h3>
+            <p id="scenario-description" class="muted"></p>
+            <form id="scenario-form"></form>
+            <div id="scenario-error" class="inline-error" hidden></div>
+            <div id="scenario-result" class="scenario-result" hidden></div>
+          </section>
+        </div>
+      </section>
+
+      <section class="view-panel" data-panel="ask" hidden>
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Provider-neutral adapter</p>
+            <h2>Ask with the packet in view</h2>
+          </div>
+          <p class="status-chip status-neutral">Nothing is sent until you ask</p>
+        </div>
+        <div class="query-layout">
+          <section class="ledger-panel">
+            <label class="field-stack" for="finance-question">
+              <span>Your question</span>
+              <textarea id="finance-question" rows="5" placeholder="What would reducing recurring expenses do to my savings runway?"></textarea>
+            </label>
+            <label class="field-stack" for="scenario-assumptions">
+              <span>Scenario assumptions (optional JSON)</span>
+              <textarea id="scenario-assumptions" rows="4" spellcheck="false" placeholder='{"monthlyExpenseReduction": 100}'></textarea>
+            </label>
+            <label class="check-row">
+              <input id="include-transactions" type="checkbox">
+              <span>Include up to 10 recent transactions. Descriptions and internal IDs remain excluded.</span>
+            </label>
+            <button id="build-preview" class="button" type="button">Build context preview</button>
+            <p id="query-error" class="inline-error" hidden></p>
+          </section>
+          <section class="packet-panel" aria-labelledby="packet-title">
+            <div class="packet-heading">
+              <div>
+                <p class="eyebrow">Inspectable context</p>
+                <h3 id="packet-title">What would leave this machine</h3>
+              </div>
+              <div class="button-row">
+                <button id="copy-packet" class="button button-secondary button-small" type="button" disabled>Copy</button>
+                <button id="download-packet" class="button button-secondary button-small" type="button" disabled>Download</button>
+              </div>
+            </div>
+            <div id="packet-placeholder" class="packet-placeholder">
+              Build a preview to inspect every field. No provider is configured and no transmission occurs.
+            </div>
+            <pre id="context-packet" hidden tabindex="0"></pre>
+          </section>
+        </div>
+        <section class="adapter-note" aria-labelledby="ask-local-title">
+          <h3 id="ask-local-title">Ask a local model</h3>
+          <p>Opt in by pointing at a model server on your own machine or network. The packet above is exactly what gets sent; it never leaves your network. Ollama's default endpoint is <code>http://127.0.0.1:11434/v1</code>.</p>
+          <div class="ask-controls">
+            <label class="field-stack" for="llm-endpoint">
+              <span>Local endpoint (http, private network only)</span>
+              <input id="llm-endpoint" type="text" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:11434/v1">
+            </label>
+            <label class="field-stack" for="llm-model">
+              <span>Model (blank = first loaded model)</span>
+              <input id="llm-model" type="text" spellcheck="false" autocomplete="off" placeholder="auto">
+            </label>
+            <button id="ask-local" class="button" type="button">Ask locally</button>
+          </div>
+          <p id="ask-status" class="muted" hidden></p>
+          <p id="ask-error" class="inline-error" hidden></p>
+          <div id="ask-answer" class="ask-answer" hidden tabindex="0"></div>
+        </section>
+      </section>
+    </div>
+  </main>
+
+  <footer>
+    <p>Bound to <code>127.0.0.1</code>. No analytics, trackers, external scripts, fonts, or hosted services.</p>
+  </footer>
+</body>
+</html>

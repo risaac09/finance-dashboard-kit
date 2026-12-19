@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "transactions.schema.json",
+  "title": "Transactions",
+  "description": "Personal transactions imported from bank and card exports. Amount is signed: negative for spend, positive for income or payment/credit. Deduplicated by hash.",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "required": ["id", "accountId", "date", "amount", "hash"],
+    "properties": {
+      "id": { "type": "string", "pattern": "^t-[a-z0-9-]+$" },
+      "accountId": { "type": "string", "pattern": "^acct-[a-z0-9-]+$" },
+      "date": { "type": "string", "format": "date" },
+      "amount": { "type": "number", "description": "USD. Negative = money out, positive = money in." },
+      "description": { "type": "string", "description": "Raw description from the export." },
+      "merchant": { "type": ["string", "null"], "description": "Cleaned merchant name." },
+      "category": { "type": ["string", "null"] },
+      "subcategory": { "type": ["string", "null"] },
+      "transfer": { "type": "boolean", "default": false, "description": "True for inter-account transfers and card payments, which are excluded from spend totals." },
+      "shared": { "type": "boolean", "default": false, "description": "Household spend split 50/50 with the partner; the report counts it at half against the personal guardrail. Derived by sharedRules in registry/finance-rules.json plus the account sharedSpend default; stored sparse (present only when true). Never set on transfers." },
+      "pending": { "type": "boolean", "default": false, "description": "Plaid still calls this row an authorization hold, not settled money. A pre-auth can post at a different amount or never post at all. Set only by the Plaid feed and refreshed from every incoming Plaid row, so it clears when the charge posts; stored sparse (present only when true). No report reads it yet." },
+      "source": { "type": ["string", "null"], "description": "Import file name or origin (e.g. plaid:mybank)." },
+      "plaidId": { "type": ["string", "null"], "description": "Plaid transaction_id, for incremental sync upserts and removals." },
+      "transactionCode": { "type": ["string", "null"], "description": "Plaid's transaction_code (e.g. \"cheque\"), when present. Kept so sd-fin-categorize can replay the plaidCheckRule check-detection (registry/finance-rules.json) from the stored row instead of only at import time." },
+      "hash": { "type": "string", "description": "Dedup key: sha1 of accountId|date|amount|normalized-description." },
+      "imported": { "type": "string", "format": "date-time" }
+    }
+  }
+}
